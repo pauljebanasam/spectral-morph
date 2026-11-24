@@ -1,0 +1,15 @@
+{
+ "X": 1.0,
+ "Y": 1.0,
+ "x": 0.0,
+ "y": 0.0,
+ "q": 0.0,
+ "e": 0.5,
+ "phasesync": 0.5,
+ "transients": 0,
+ "window": 1250,
+ "fftover": 0,
+ "overlap": 4.0,
+ "sr": 44100,
+ "latency": 1563
+}

@@ -1,0 +1,45 @@
+# The A/B test matrix. BOTH sides read this file, so they can never drift apart:
+#   ab_render.py  -> renders the engine side with these values
+#   ab_runner.js  -> drives supervp.cross~ in Max with these values
+#
+# Every row is fully specified: there is no hidden baseline. The text after "#" on each row is the
+# description that appears in ab_report.md. The "preset" column only names the output files
+# (preset-<n>_cross-engine.wav / preset-<n>_cross_external.wav).
+#
+# All rows use the heavy engine settings you asked for: window 8192, overlap 8, FFT oversampling *3*.
+# You asked for FFT oversampling 4, and that is NOT usable here: supervp.cross~ refuses it at window 8192 and
+# clamps it itself, posting "argument frequency oversampling too big (set to 3.000000)" (measured 2026-11-19,
+# first run of this matrix). Leaving the matrix at 4 would have the engine run a 131072-point FFT against the
+# external's 65536-point one, which is a silent parity break - the two sides would no longer be doing the
+# same job. So both sides are now set to 3, i.e. a 65536-point FFT, the largest the external will accept at
+# this window size. `collect` now cross-checks the external's own reported settings against this file and
+# fails the report if they ever disagree again. See README.md and spec.md 3.2.
+#
+# This is still by far the heaviest configuration either side has ever been run at: the measurement rounds
+# only went to window 4096 / fftover 1.
+#
+# Why the X/Y/x/y columns differ between rows, rather than all sitting at one baseline: several of the
+# settings you listed only have an audible effect under particular conditions, measured in Phase 2:
+#   - Phase Sync does nothing at all unless BOTH streams contribute frequencies and one is stronger
+#     (spec Q17: with a single frequency source, phasesync 0 and 0.5 give identical output), and it is
+#     switched off entirely when the two frequency weights are equal (spec 4.5, the cross_ps rule).
+#     Rows 8 and 9 therefore use Freq Left 0.8 / Freq Right 0.2.
+#   - Transient preservation needs phase synchronisation on, so it too needs a clear stronger frequency
+#     track. Rows 6 and 7 use Freq Left 1 / Freq Right 0 with the amplitudes mixed.
+#   - Rows 4 and 5 are expected to be IDENTICAL to each other: Q Factor 0 removes the product term, so
+#     Q Exponent has no effect. Kept as you listed them; they double as a control that both sides agree.
+#   - Rows 8 and 9 will come out IDENTICAL on the engine side and (per Phase 2) DIFFERENT on the external's.
+#     The engine currently uses Phase Sync only as an on/off gate for transient preservation; it has no
+#     effect on the phase-locking width, because the Phase 3 fit settled on a rule that ignores it. The
+#     external does respond to it. That gap is the point of these two rows - see README.md.
+#
+# preset  X    Y    x    y    q    e    phasesync  window  fftover  overlap  transients
+1         0.5  1    0.5  0    0    0.5  0.5        8192    3        8        0   # Amp Balance 0.5 (amplitudes 50/50, frequencies from Sound1)
+2         1    0.5  0    0.5  0    0.5  0.5        8192    3        8        0   # Freq Balance 0.5 (amplitudes from Sound1, frequencies 50/50)
+3         0.5  0.5  0.5  0.5  0.5  0    0.5        8192    3        8        0   # Q Factor 0.5, Q Exponent 0 (product term becomes a constant q on every bin - deliberately extreme, expect it loud)
+4         0.5  0.5  0.5  0.5  0    0.5  0.5        8192    3        8        0   # Q Factor 0, Q Exponent 0.5 (product term off)
+5         0.5  0.5  0.5  0.5  0    0    0.5        8192    3        8        0   # Q Factor 0, Q Exponent 0 (product term off - identical to row 4 by construction)
+6         0.5  1    0.5  0    0    0.5  0.5        8192    3        8        1   # Transients On (amplitudes 50/50, frequencies from Sound1 so phase sync is active)
+7         0.5  1    0.5  0    0    0.5  0.5        8192    3        8        0   # Transients Off (same settings as row 6, transients off - compare the two)
+8         1    0.8  0    0.2  0    0.5  0          8192    3        8        0   # Phase Sync 0 (frequencies mixed 0.8/0.2 so phase sync has something to do)
+9         1    0.8  0    0.2  0    0.5  0.5        8192    3        8        0   # Phase Sync 0.5 (same settings as row 8 - compare the two)

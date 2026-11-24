@@ -1,0 +1,17 @@
+# The A/B test matrix. BOTH sides read this file, so they can never drift apart:
+#   ab_render.py  -> renders the engine side with these values
+#   ab_runner.js  -> drives supervp.cross~ in Max with these values
+#
+# Values default to the eight help-patch presets (spec.md section 3.3) at the help patch's own window
+# settings (1024 / 0 / 4, transients off). Edit this file to run the same A/B at other settings; both sides
+# follow automatically. The "preset" column only names the output files (preset-<n>_cross-*.wav).
+#
+# preset  X  Y  x  y  q  e     phasesync  window  fftover  overlap  transients
+1         1  1  0  0  0  0.5   0.5        1024    0        4        0
+2         0  0  1  1  0  0.5   0.5        1024    0        4        0
+3         1  0  0  1  0  0.5   0.5        1024    0        4        0
+4         0  1  1  0  0  0.5   0.5        1024    0        4        0
+5         1  1  0  0  1  0.75  0.75       1024    0        4        0
+6         0  0  1  1  1  0.75  0.75       1024    0        4        0
+7         1  0  0  1  1  0.75  0.75       1024    0        4        0
+8         0  1  1  0  1  0.75  0.75       1024    0        4        0

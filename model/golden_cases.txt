@@ -1,0 +1,30 @@
+# Cases rendered to model/golden/<case>.wav by `python3 model/evaluate.py --golden $(grep -v '^#' model/golden_cases.txt)`
+# for the Phase 4 C++ engine tests (spec 6.8: C++ output must match these to -90 dB). One per behaviour.
+001_A_S01
+003_A_S01
+004_A_S01
+005_A_S01
+027_A_S07
+043_B_S01
+054_C_S01
+061_C_S01
+062_C_S01
+063_C_S02
+066_D_S10
+089_E_S07
+115_E_S07
+121_E_S07
+017_A_S06
+097_E_S07
+105_E_S07
+211_H_S01
+219_H_S01
+274_H_S01
+297_I_S06
+279_I_S06R
+308_I_S06R
+333_J_S07
+334_J_S01
+358_K_S01
+382_K_S01
+387_L_S12

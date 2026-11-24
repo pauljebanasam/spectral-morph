@@ -1,0 +1,49 @@
+# --- build output -------------------------------------------------------------------------------
+build/
+*.o
+*.a
+*.dylib
+*.component
+compile_commands.json
+.cache/
+
+# --- macOS / editors ----------------------------------------------------------------------------
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# --- large regenerable data ---------------------------------------------------------------------
+# Test signals: regenerate with `python3 harness/generate_stimuli.py` (20 MB).
+harness/stimuli/
+# NOTE: model/golden/ is deliberately NOT ignored (65 MB, largest file 1.6 MB). It cannot be
+# regenerated from this repository alone: model/evaluate.py builds it from the Max external's
+# recordings, which are the 2.3 GB excluded below. Without it engine/build/golden_test cannot run,
+# so the engine would lose its only test against the reference model. Keep it tracked.
+# Recordings of the Max external, used for the Phase 2 measurements (1.2 GB + 1.1 GB).
+# results.csv and report.md inside renders/ ARE tracked: they are the measurements themselves.
+harness/renders/*
+!harness/renders/results.csv
+!harness/renders/report.md
+harness/renders_selftest/
+
+# --- third-party material that must not be redistributed ----------------------------------------
+# IRCAM's SuperVP documentation and the published papers the research cites. Cited by filename and
+# section in docs/research-notes.md; obtain them from their original sources.
+docs/papers/
+docs/supervp/
+
+# --- private documents ---------------------------------------------------------------------------
+# The research brief for a Claude research agent: lives in this folder and in the Claude project
+# knowledge base, but is not published. It points at the private development summary, which is kept
+# outside this folder entirely (~/Desktop/spectral_morph-summary.md).
+spectral_morph-research.md
+spectral_morph-summary.md
+
+# --- private audio and test runs ----------------------------------------------------------------
+# Your own input material and the rendered A/B pairs. The reports in outputs/ are text and tracked.
+AB Tests/inputs/
+AB Tests/raw/
+AB Tests/outputs/*
+!AB Tests/outputs/ab_report.md

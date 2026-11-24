@@ -1,0 +1,18 @@
+Copyright (c) 2026 Paul Jebanasam
+
+All rights reserved.
+
+This software and its accompanying documentation are made available for reference only.
+No permission is granted to use, copy, modify, merge, publish, distribute, sublicense or
+sell copies of this software, in whole or in part, without the prior written permission of
+the copyright holder.
+
+NOTE FOR THE AUTHOR: this is a deliberately conservative default, chosen because it keeps
+every option open. Granting a permissive licence later is simple; withdrawing one that has
+already been published is not. Replace this file with MIT, Apache-2.0, GPL-3.0 or any other
+licence when you have decided how you want the project used.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.

@@ -1,0 +1,111 @@
+// AU wrapper around the crossvp engine (spec.md section 5).
+//
+// Buses: main stereo/mono in -> matching out, plus a "Sidechain" input bus (spec 3.1: left stream = main bus,
+// right stream = sidechain bus). Stereo is run as two independent mono engines (one per channel), each fed
+// (main channel, sidechain channel) [spec 3.1].
+//
+// Window size / FFT oversampling / overlap are not automatable (spec 3.2) and changing any of them, or the
+// transients switch, re-initialises the engine; that work happens on a background thread and is crossfaded
+// into the audio path so that processBlock() itself never allocates, locks, or blocks (spec 5, "DSP thread").
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <memory>
+
+#include <crossvp/Engine.h>
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include "Params.h"
+#include "Presets.h"
+
+class SpectralMorphAudioProcessor : public juce::AudioProcessor,
+                                  private juce::Thread,
+                                  private juce::AudioProcessorValueTreeState::Listener {
+public:
+    SpectralMorphAudioProcessor();
+    ~SpectralMorphAudioProcessor() override;
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    // A plain literal rather than the JucePlugin_Name macro: that macro is only defined inside targets that
+    // juce_add_plugin() generates (AU/Standalone), so depending on it here would stop this header from being
+    // usable from a plain unit-test executable (tests/processor_test.cpp). Must match CMakeLists.txt PRODUCT_NAME.
+    const juce::String getName() const override { return "Spectral Morph"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    // The 8 supervp.cross~ help-patch presets (spec 3.3), exposed as AU factory presets: Logic's own plugin
+    // header preset menu lists and recalls them via this, with no extra UI needed (also used by PluginEditor's
+    // own preset combo box for the Standalone app, where Logic's header is absent).
+    int getNumPrograms() override { return (int) Presets::kPresets.size(); }
+    int getCurrentProgram() override { return currentProgram_; }
+    void setCurrentProgram(int index) override;
+    const juce::String getProgramName(int index) override;
+    void changeProgramName(int, const juce::String&) override {}
+
+    void getStateInformation(juce::MemoryBlock& destData) override;
+    void setStateInformation(const void* data, int sizeInBytes) override;
+
+    juce::AudioProcessorValueTreeState apvts{*this, nullptr, "PARAMS", Params::createParameterLayout()};
+
+private:
+    // One crossvp::Engine per audio channel (1 for mono, 2 for stereo), prepared for one Config.
+    struct EngineChannelSet {
+        std::array<std::unique_ptr<crossvp::Engine>, 2> engines;
+        int numChannels = 0;
+        crossvp::Config config;
+    };
+
+    std::unique_ptr<EngineChannelSet> buildEngineSet(const crossvp::Config& cfg, int numChannels, int maxBlock) const;
+    crossvp::Config configFromParams() const;
+    crossvp::Params liveParams() const;
+    int computeLatency(const crossvp::Config& cfg) const;
+    void pushLiveParams(EngineChannelSet& set) const;
+
+    // Background re-initialisation thread (juce::Thread base). Builds a new EngineChannelSet off the audio
+    // thread whenever the window/fftover/overlap/transients parameters change, then hands it to the audio
+    // thread for a short crossfade. See the class comment above and PROVENANCE.md ("Model/engine: ...").
+    void run() override;
+
+    // AudioProcessorValueTreeState::Listener: one-way push-through for the Amp/Freq Balance macros (spec 3.2)
+    // into ampLeft/ampRight and freqLeft/freqRight. Does not read back from those four, so there is no
+    // feedback loop (PROVENANCE.md). May run on the audio thread if the host automates these; see the .cpp.
+    void parameterChanged(const juce::String& parameterID, float newValue) override;
+
+    int currentProgram_ = 0;
+
+    static constexpr int kGarbageSlots = 4;
+
+    std::atomic<EngineChannelSet*> current_{nullptr};
+    std::atomic<EngineChannelSet*> incoming_{nullptr};
+    std::array<std::atomic<EngineChannelSet*>, kGarbageSlots> garbage_{};
+
+    juce::SpinLock requestLock_;
+    crossvp::Config requestedConfig_{};
+    std::atomic<bool> requestDirty_{false};
+
+    int maxBlockSize_ = 512;
+    int numChannels_ = 2;
+    double sampleRate_ = 44100.0;
+
+    // audio-thread-only crossfade state (never touched by the background thread)
+    bool isFading_ = false;
+    EngineChannelSet* fadeFrom_ = nullptr;
+    EngineChannelSet* fadeTo_ = nullptr;
+    int crossfadeLength_ = 0;
+    int crossfadeRemaining_ = 0;
+
+    juce::AudioBuffer<float> fadeFromBuffer_, fadeToBuffer_;
+    juce::AudioBuffer<float> silentSidechain_;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectralMorphAudioProcessor)
+};
