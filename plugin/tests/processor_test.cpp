@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -55,10 +56,95 @@ Histories runSine(SpectralMorphAudioProcessor& proc, int numBlocks, int blockSiz
     return h;
 }
 
+// T5: a window change 1024 -> 8192 at overlap 8 mid-stream, on stereo noise. The change is requested at
+// `changeAt`; the test then pumps the message loop until the background thread has handed the new engine set
+// over (its latency update arrives right after the handoff), so the set is picked up at the first sample of the
+// next block, `handoff`. Measures the RMS of every 10 ms window (sliding, 1-sample step) from 100 ms before the
+// handoff to the end, relative to the steady-state RMS before the change.
+struct TransitionResult {
+    double steadyDb = 0, minSegRelDb = 0;
+    long long minSegAfterHandoff = 0, samplesBelow4dB = 0, firstBelow = -1, lastBelow = -1;
+    size_t handoff = 0;
+    int latBefore = 0, latAfter = 0;
+    bool nonFinite = false;
+    int handoffs = 0;
+    Stereo out;   // after the run plus 600 ms of message-loop time and another 0.5 s of audio
+    long long zeroRunStart = 0, zeroRunLength = 0;   // longest run of exact 0.0f samples after the handoff (L)
+};
+
+TransitionResult runTransition(double sr, float wetDb, float dryMainDb, bool transients) {
+    TransitionResult r;
+    const int blockSize = 512;
+    const size_t changeAt = 44032;   // block-aligned, ~1 s
+    const Signal sig = makeNoise(changeAt + (size_t) (2.5 * sr), 51, 52);
+    SpectralMorphAudioProcessor proc;
+    setConfig(proc, 1024, 8.0, transients);
+    setParam(proc, Params::wetLevelId, wetDb);
+    setParam(proc, Params::dryMainLevelId, dryMainDb);
+    proc.prepareToPlay(sr, blockSize);
+    r.latBefore = proc.getLatencySamples();
+    auto out = runSignal(proc, sig, blockSize, [&](size_t pos) {
+        if (pos == changeAt) setParam(proc, Params::windowSizeId, (float) Params::windowSizeChoices.indexOf(8192));
+        if (pos == changeAt + (size_t) blockSize) {
+            for (int i = 0; i < 200 && proc.getLatencySamples() == r.latBefore; ++i)
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            r.handoff = pos;
+        }
+    });
+    r.latAfter = proc.getLatencySamples();
+    r.nonFinite = anyNonFinite(out.l) || anyNonFinite(out.r);
+    // Give the background thread time to (wrongly) build a second set, then run more audio so it would be
+    // picked up. 1.0 did exactly that (PROVENANCE.md, 2026-12-05); the count must stay at 1.
+    for (int i = 0; i < 60; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    runSignal(proc, makeNoise((size_t) (0.5 * sr), 53, 54), blockSize);
+    r.handoffs = proc.getNumEngineHandoffs();
+    const int seg = (int) std::lround(0.010 * sr);
+    double worst = 1e9;
+    for (const auto* ch : {&out.l, &out.r}) {
+        const auto& v = *ch;
+        double steady = 0;
+        const size_t s0 = (size_t) r.latBefore + 4096;
+        for (size_t i = s0; i < changeAt; ++i) steady += (double) v[i] * v[i];
+        steady /= (double) (changeAt - s0);
+        r.steadyDb = 10.0 * std::log10(steady);
+        std::vector<double> cum(v.size() + 1, 0.0);
+        for (size_t i = 0; i < v.size(); ++i) cum[i + 1] = cum[i] + (double) v[i] * v[i];
+        for (size_t a = r.handoff - (size_t) (0.1 * sr); a + (size_t) seg <= v.size(); ++a) {
+            double ms = (cum[a + (size_t) seg] - cum[a]) / seg;
+            double rel = 10.0 * std::log10(ms / steady + 1e-30);
+            if (rel < worst) { worst = rel; r.minSegAfterHandoff = (long long) a - (long long) r.handoff; }
+            if (rel < -4.0) {
+                ++r.samplesBelow4dB;
+                long long at = (long long) a - (long long) r.handoff;
+                if (r.firstBelow < 0 || at < r.firstBelow) r.firstBelow = at;
+                r.lastBelow = std::max(r.lastBelow, at + seg);
+            }
+        }
+    }
+    r.minSegRelDb = worst;
+    long long run = 0;
+    for (size_t i = r.handoff; i < out.l.size(); ++i) {
+        run = out.l[i] == 0.0f ? run + 1 : 0;
+        if (run > r.zeroRunLength) { r.zeroRunLength = run; r.zeroRunStart = (long long) (i - r.handoff) - run + 1; }
+    }
+    r.out = std::move(out);
+    return r;
+}
+
+void printTransition(const char* name, const TransitionResult& r) {
+    std::printf("T5%s: latency %d -> %d, steady %.1f dB RMS, worst 10 ms window %.1f dB re steady at handoff%+lld, "
+                "%lld window positions below -4 dB", name, r.latBefore, r.latAfter, r.steadyDb, r.minSegRelDb,
+                r.minSegAfterHandoff, r.samplesBelow4dB);
+    if (r.samplesBelow4dB > 0) std::printf(" (from handoff%+lld to %+lld samples)", r.firstBelow, r.lastBelow);
+    if (r.zeroRunLength > 0)
+        std::printf("; longest exact-zero run %lld samples from handoff%+lld", r.zeroRunLength, r.zeroRunStart);
+    std::printf("; %d handoff(s)%s\n", r.handoffs, r.nonFinite ? ", NON-FINITE SAMPLES" : "");
+}
+
 }  // namespace
 
 int main() {
-    // The background reinit thread posts the latency update via MessageManager::callAsync (PluginProcessor.cpp,
+    // The background reinit thread posts the latency update through juce::AsyncUpdater (PluginProcessor.cpp,
     // run()), since a real host always runs a message loop; this console test must run one too, briefly, to
     // observe that update (see the window-size-change case below).
     juce::ScopedJuceInitialiser_GUI juceInit;
@@ -136,7 +222,7 @@ int main() {
             }
         });
         // give the background thread time to build the new engine, and pump the message loop so the
-        // MessageManager::callAsync latency update (PluginProcessor.cpp, run()) actually gets dispatched
+        // async latency update (PluginProcessor.cpp, run()) actually gets dispatched
         for (int i = 0; i < 50 && proc.getLatencySamples() == 1280; ++i)
             juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
         int newLatency = proc.getLatencySamples();
@@ -306,6 +392,53 @@ int main() {
         std::printf("T7 1.0 session load: new parameters %s; output %s T1 reference\n",
                     allDefault ? "all at defaults" : "NOT at defaults", same ? "memcmp-equal to" : "DIFFERENT from");
         if (!allDefault || !same) { std::printf("  FAIL: 1.0 session did not load as 1.0\n"); ++failures; }
+    }
+
+    // --- T5. Engine transition (window 1024 -> 8192, overlap 8): (a) wet identity, (b) dry main ---
+    {
+        auto a = runTransition(sr, 0.0f, Params::levelMinDb, false);
+        auto b = runTransition(sr, Params::levelMinDb, 0.0f, false);
+        printTransition("(a) wet 0 dB identity, dry -inf", a);
+        printTransition("(b) wet -inf, dry main 0 dB   ", b);
+        // With the identity preset, (a) is the delayed input through the engines and (b) the delayed input through
+        // the dry taps: if both cross over in step, the two outputs match through the whole transition.
+        const size_t from = (size_t) a.latBefore, to = a.out.l.size();
+        const double abRes = std::max(residualDb(a.out.l, b.out.l, from, to), residualDb(a.out.r, b.out.r, from, to));
+        std::printf("T5 (a) vs (b), whole run including the transition: residual %.1f dB\n", abRes);
+        if (a.handoff != b.handoff) std::printf("  (note: handoffs at different samples, %zu vs %zu)\n", a.handoff, b.handoff);
+        for (auto* r : {&a, &b}) {
+            if (r->minSegRelDb < -4.0 || r->nonFinite || r->latAfter != 9216 || r->handoffs != 1) {
+                std::printf("  FAIL: transition gap, non-finite output, wrong new latency, or not exactly one handoff\n");
+                ++failures;
+            }
+        }
+        // Informational (not in the spec's pass condition): the same with Transient Preservation on.
+        auto at = runTransition(sr, 0.0f, Params::levelMinDb, true);
+        auto bt = runTransition(sr, Params::levelMinDb, 0.0f, true);
+        printTransition("(a, transients on, info)", at);
+        printTransition("(b, transients on, info)", bt);
+        if (at.latAfter != 10241 || bt.latAfter != 10241 || at.handoffs != 1 || bt.handoffs != 1 || at.nonFinite || bt.nonFinite) {
+            std::printf("  FAIL: transients-on transition: wrong latency, not exactly one handoff, or non-finite output\n");
+            ++failures;
+        }
+    }
+
+    // --- Latency update of a destroyed processor must never reach anything (1.0 used callAsync([this])) ---
+    {
+        std::optional<SpectralMorphAudioProcessor> slot;
+        slot.emplace();
+        slot->prepareToPlay(sr, blockSize);
+        setParam(*slot, Params::windowSizeId, (float) Params::windowSizeChoices.indexOf(8192));
+        runSignal(*slot, makeNoise(512, 1, 2), blockSize);   // posts the reinit request
+        juce::Thread::sleep(600);                              // the set is built and its latency update queued
+        slot.reset();                                          // destroyed before the message loop runs
+        slot.emplace();                                        // very likely at the same address
+        setConfig(*slot, 1024, 8.0, true);
+        slot->prepareToPlay(sr, blockSize);
+        for (int i = 0; i < 30; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        const int lat = slot->getLatencySamples();
+        std::printf("stale latency update: new instance reports %d after pumping (expect its own 1281)\n", lat);
+        if (lat != 1281) { std::printf("  FAIL: a destroyed processor's latency update was delivered\n"); ++failures; }
     }
 
     std::printf(failures == 0 ? "ALL PASS\n" : "%d FAILURE(S)\n", failures);

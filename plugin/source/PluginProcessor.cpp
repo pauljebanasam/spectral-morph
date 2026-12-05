@@ -27,6 +27,7 @@ SpectralMorphAudioProcessor::~SpectralMorphAudioProcessor() {
     apvts.removeParameterListener(Params::ampBalanceId, this);
     apvts.removeParameterListener(Params::freqBalanceId, this);
     stopThread(2000);
+    cancelPendingUpdate();
     delete current_.load();
     delete incoming_.exchange(nullptr);
     for (auto& g : garbage_) delete g.exchange(nullptr);
@@ -167,7 +168,9 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     isFading_ = false;
     fadeFrom_ = fadeTo_ = nullptr;
     crossfadeLength_ = (int) std::round(0.05 * sampleRate_);   // ~50 ms (spec 3.2, "short engine crossfade")
-    crossfadeRemaining_ = 0;
+    fadeWarmup_ = 0;
+    fadeElapsed_ = 0;
+    lastRequestedConfig_ = cfg;
 }
 
 void SpectralMorphAudioProcessor::releaseResources() {}
@@ -208,9 +211,12 @@ void SpectralMorphAudioProcessor::run() {
             return;
         }
         incoming_.store(raw);
-        juce::MessageManager::callAsync([this, lat = raw->latency] { setLatencySamples(lat); });
+        pendingLatency_.store(raw->latency);
+        triggerAsyncUpdate();
     }
 }
+
+void SpectralMorphAudioProcessor::handleAsyncUpdate() { setLatencySamples(pendingLatency_.load()); }
 
 void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     processInternal(buffer);
@@ -219,14 +225,16 @@ void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 void SpectralMorphAudioProcessor::processInternal(juce::AudioBuffer<float>& buffer) {
     juce::ScopedNoDenormals noDenormals;
 
-    // Request a reinit if a window/fftover/overlap/transients parameter changed since the last block. This
-    // only ever writes a small POD struct behind a try-lock, never blocks.
+    // Request a reinit if a window/fftover/overlap/transients parameter differs from the config last requested.
+    // This only ever writes a small POD struct behind a try-lock, never blocks; if the try-lock fails,
+    // lastRequestedConfig_ is left alone so the next block tries again.
     auto cfg = configFromParams();
-    if (auto* cur = current_.load(); cur == nullptr || !(cur->config == cfg)) {
+    if (cfg != lastRequestedConfig_) {
         if (requestLock_.tryEnter()) {
             requestedConfig_ = cfg;
             requestDirty_.store(true);
             requestLock_.exit();
+            lastRequestedConfig_ = cfg;
         }
     }
 
@@ -276,7 +284,11 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
             pushLiveParams(*fadeFrom_);
             pushLiveParams(*fadeTo_);
             isFading_ = true;
-            crossfadeRemaining_ = crossfadeLength_;
+            // Warm-up (feature spec 6.2): L_new samples of silence, then one window so every frame contributing
+            // to the faded-in output lies entirely after the handoff.
+            fadeWarmup_ = fadeTo_->latency + fadeTo_->config.window;
+            fadeElapsed_ = 0;
+            handoffCount_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -297,11 +309,13 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
             fadeTo_->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
                                                     fadeToBuffer_.getWritePointer(ch), n);
         }
+        // g(t) = clamp((t - W) / crossfadeLength_, 0, 1), t = samples since the pickup (feature spec 6.2).
         float* gains = fadeGain_.getWritePointer(0);
         for (int i = 0; i < n; ++i) {
-            float g = crossfadeLength_ > 0
-                          ? 1.0f - (float) std::max(0, crossfadeRemaining_ - i) / (float) crossfadeLength_
-                          : 1.0f;
+            const long long t = fadeElapsed_ + i - fadeWarmup_;
+            float g = t <= 0 ? 0.0f
+                    : (crossfadeLength_ <= 0 || t >= crossfadeLength_) ? 1.0f
+                    : (float) t / (float) crossfadeLength_;
             gains[i] = g;
             for (int ch = 0; ch < numCh; ++ch)
                 wetBuffer_.getWritePointer(ch)[i] = (1.0f - g) * fadeFromBuffer_.getReadPointer(ch)[i]
@@ -317,8 +331,9 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
     // 6. Advance the ring, then finish the transition if it has run its course.
     ringPos_ = (ringPos_ + n) & ringMask_;
     if (fading) {
-        crossfadeRemaining_ -= n;
-        if (crossfadeRemaining_ <= 0) {
+        fadeElapsed_ += n;
+        // Done once the last sample processed had g = 1 (t_last = fadeElapsed_ - 1 >= W + crossfadeLength_).
+        if (fadeElapsed_ > (long long) fadeWarmup_ + crossfadeLength_) {
             isFading_ = false;
             current_.store(fadeTo_);
             auto* old = fadeFrom_;

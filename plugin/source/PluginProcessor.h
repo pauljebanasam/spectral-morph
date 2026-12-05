@@ -21,6 +21,7 @@
 
 class SpectralMorphAudioProcessor : public juce::AudioProcessor,
                                   private juce::Thread,
+                                  private juce::AsyncUpdater,
                                   private juce::AudioProcessorValueTreeState::Listener {
 public:
     SpectralMorphAudioProcessor();
@@ -57,6 +58,10 @@ public:
 
     juce::AudioProcessorValueTreeState apvts{*this, nullptr, "PARAMS", Params::createParameterLayout()};
 
+    // Number of engine-set handoffs picked up since construction (diagnostic, read by processor_test to check
+    // that one settings change causes exactly one re-initialisation).
+    int getNumEngineHandoffs() const { return handoffCount_.load(); }
+
 private:
     // One crossvp::Engine per audio channel (1 for mono, 2 for stereo), prepared for one Config.
     struct EngineChannelSet {
@@ -79,6 +84,12 @@ private:
     // thread whenever the window/fftover/overlap/transients parameters change, then hands it to the audio
     // thread for a short crossfade. See the class comment above and PROVENANCE.md ("Model/engine: ...").
     void run() override;
+
+    // Posts a new set's latency to the host on the message thread (juce::AsyncUpdater). Replaces 1.0's
+    // MessageManager::callAsync([this, ...]), which could run after the processor had been destroyed; a pending
+    // async update is cancelled when the processor is destroyed. Same timing as 1.0: posted at handoff.
+    void handleAsyncUpdate() override;
+    std::atomic<int> pendingLatency_{0};
 
     // AudioProcessorValueTreeState::Listener: one-way push-through for the Amp/Freq Balance macros (spec 3.2)
     // into ampLeft/ampRight and freqLeft/freqRight. Does not read back from those four, so there is no
@@ -117,17 +128,26 @@ private:
     juce::SpinLock requestLock_;
     crossvp::Config requestedConfig_{};
     std::atomic<bool> requestDirty_{false};
+    // Audio-thread only: the config most recently posted to the background thread (or built in prepareToPlay).
+    // A request is posted only when the parameters differ from it. 1.0 compared against current_, which only
+    // changes when a transition ends, so it kept re-posting during the build and the fade and every change
+    // re-initialised the engine twice (measured 2026-12-05, PROVENANCE.md).
+    crossvp::Config lastRequestedConfig_{};
 
     int maxBlockSize_ = 512;
     int numChannels_ = 2;
     double sampleRate_ = 44100.0;
 
-    // audio-thread-only crossfade state (never touched by the background thread)
+    // Audio-thread-only transition state (never touched by the background thread). isFading_ covers the warm-up
+    // and the fade together (feature spec 6.2): the new set runs alongside the old one for fadeWarmup_ =
+    // L_new + window_new samples while the old one is still heard, then g ramps 0 -> 1 over crossfadeLength_.
     bool isFading_ = false;
     EngineChannelSet* fadeFrom_ = nullptr;
     EngineChannelSet* fadeTo_ = nullptr;
     int crossfadeLength_ = 0;
-    int crossfadeRemaining_ = 0;
+    int fadeWarmup_ = 0;
+    long long fadeElapsed_ = 0;   // samples since the new set was picked up
+    std::atomic<int> handoffCount_{0};
 
     EngineChannelSet* retiredPending_ = nullptr;   // audio-thread only; see retireEngineSet()
 

@@ -72,8 +72,8 @@ target_link_libraries(SpectralMorph PUBLIC
 add_executable(processor_test tests/processor_test.cpp)
 target_link_libraries(processor_test PRIVATE SpectralMorph)
 target_include_directories(processor_test PRIVATE source)
-# Only this console test needs a local dispatch loop (to flush the background thread's MessageManager::callAsync
-# latency update, PluginProcessor.cpp run()); the shipped plugin targets do not get this definition.
+# Only this console test needs a local dispatch loop (to flush the background thread's asynchronous latency
+# update, PluginProcessor.cpp run(), juce::AsyncUpdater); the shipped plugin targets do not get this definition.
 target_compile_definitions(processor_test PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
 
 # T2 of docs/features/dry-wet-envelope.md (dry/wet alignment over every window/overlap/transients setting).
