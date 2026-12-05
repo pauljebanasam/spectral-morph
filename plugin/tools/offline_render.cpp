@@ -8,7 +8,10 @@
 //   offline_render --main file.wav [--sidechain file.wav] --out file.wav
 //                  [--preset 1-8] [--X v] [--Y v] [--x v] [--y v] [--q v] [--e v] [--phasesync v]
 //                  [--window N] [--fftover N] [--overlap N] [--transients]
-// With no --preset/--X.../--window... given, defaults to preset 1 (identity) at 1024/0/4.
+//                  [--wet-db v] [--dry-main-db v] [--dry-sc-db v]          (dB, each accepts -inf)
+//                  [--shape-main] [--shape-sc] [--attack-ms v] [--release-ms v] [--link v]   (link 0-100)
+// With no --preset/--X.../--window... given, defaults to preset 1 (identity) at 1024/0/4. The mixer defaults
+// (wet 0 dB, both dry -inf, shaping off) reproduce 1.0 exactly (docs/features/dry-wet-envelope.md).
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -34,7 +37,11 @@ void usage() {
     std::fprintf(stderr,
         "usage: offline_render --main file.wav [--sidechain file.wav] --out file.wav\n"
         "                      [--preset 1-8] [--X v] [--Y v] [--x v] [--y v] [--q v] [--e v] [--phasesync v]\n"
-        "                      [--window N] [--fftover N] [--overlap N] [--transients]\n");
+        "                      [--window N] [--fftover N] [--overlap N] [--transients]\n"
+        "                      [--wet-db v] [--dry-main-db v] [--dry-sc-db v]   (dB, -72 to +6; each accepts -inf)\n"
+        "                      [--shape-main] [--shape-sc] [--attack-ms v] [--release-ms v] [--link v]\n"
+        "  mixer defaults: --wet-db 0, both dry -inf, shaping off (identical to 1.0);\n"
+        "  --attack-ms 0.1-100 (default 5), --release-ms 10-2000 (default 150), --link 0-100 %% (default 0)\n");
 }
 
 std::unique_ptr<juce::AudioFormatReaderSource> openReader(juce::AudioFormatManager& fm, const juce::String& path,
@@ -112,6 +119,39 @@ int main(int argc, char** argv) {
         auto* p = proc.apvts.getParameter(Params::transientsId);
         p->setValueNotifyingHost(1.0f);
     }
+    // v1.1 mixer and envelope shaping. Levels accept "-inf"; values outside a parameter's range are an error
+    // rather than silently clamped, so a typo cannot produce a misleading render.
+    auto setLevel = [&](const char* flag, const char* paramId) {
+        const char* v = getArg(argc, argv, flag);
+        if (v == nullptr) return true;
+        const juce::String t = juce::String(v).trim().toLowerCase();
+        float dB = Params::levelMinDb;
+        if (!t.startsWith("-inf")) {
+            dB = t.getFloatValue();
+            if (dB < Params::levelMinDb || dB > Params::levelMaxDb) {
+                std::fprintf(stderr, "%s must be -inf or between %.0f and +%.0f dB\n", flag, Params::levelMinDb, Params::levelMaxDb);
+                return false;
+            }
+        }
+        auto* p = proc.apvts.getParameter(paramId);
+        p->setValueNotifyingHost(p->convertTo0to1(dB));
+        return true;
+    };
+    auto setRanged = [&](const char* flag, const char* paramId, float lo, float hi) {
+        const char* v = getArg(argc, argv, flag);
+        if (v == nullptr) return true;
+        const float x = (float) std::atof(v);
+        if (x < lo || x > hi) { std::fprintf(stderr, "%s must be between %g and %g\n", flag, lo, hi); return false; }
+        auto* p = proc.apvts.getParameter(paramId);
+        p->setValueNotifyingHost(p->convertTo0to1(x));
+        return true;
+    };
+    if (!setLevel("--wet-db", Params::wetLevelId) || !setLevel("--dry-main-db", Params::dryMainLevelId)
+        || !setLevel("--dry-sc-db", Params::drySidechainLevelId) || !setRanged("--attack-ms", Params::envAttackId, 0.1f, 100.0f)
+        || !setRanged("--release-ms", Params::envReleaseId, 10.0f, 2000.0f) || !setRanged("--link", Params::envLinkId, 0.0f, 100.0f))
+        return 2;
+    if (getFlag(argc, argv, "--shape-main")) proc.apvts.getParameter(Params::dryMainShapeId)->setValueNotifyingHost(1.0f);
+    if (getFlag(argc, argv, "--shape-sc")) proc.apvts.getParameter(Params::drySidechainShapeId)->setValueNotifyingHost(1.0f);
     proc.prepareToPlay(sr, blockSize);
 
     auto writerOptions = juce::AudioFormatWriterOptions{}.withSampleRate(sr).withNumChannels(2).withBitsPerSample(32)

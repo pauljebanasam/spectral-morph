@@ -66,7 +66,75 @@ PluginEditor::PluginEditor(SpectralMorphAudioProcessor& p) : AudioProcessorEdito
     dropdowns_.push_back(makeDropdown("Overlap", Params::overlapId));
     for (auto& d : dropdowns_) { addAndMakeVisible(d->label); addAndMakeVisible(d->box); }
 
-    setSize(720, 420);
+    // --- v1.1 Mix section (feature spec 9.1) ---
+    addAndMakeVisible(mixGroup_);
+    addAndMakeVisible(envelopeGroup_);
+    const juce::String shapeTip =
+        "Multiplies this dry signal by an envelope that follows the wet signal, per channel, so it takes on the "
+        "cross-synthesis output's dynamics and left/right shape. It follows the wet signal's absolute level and "
+        "only ever attenuates (the gain is capped at 1): a wet signal peaking at -20 dBFS holds the shaped signal "
+        "at least 20 dB down, and a silent wet signal silences it.";
+    wetFader_ = makeFader("Wet", Params::wetLevelId,
+        "Level of the cross-synthesis output. The envelope follower reads the wet signal before this fader, so "
+        "the dry signals can still be shaped with Wet at -inf.");
+    dryMainFader_ = makeFader("Dry Main", Params::dryMainLevelId,
+        "Level of the track's own input, delayed by exactly the plugin's latency so it stays sample-aligned with "
+        "the wet signal.");
+    drySidechainFader_ = makeFader("Dry Sidechain", Params::drySidechainLevelId,
+        "Level of the sidechain input, delayed by exactly the plugin's latency so it stays sample-aligned with the "
+        "wet signal. It is the same signal the engine receives, so it is silent when no sidechain is routed.");
+    dryMainShape_ = makeToggle("Shape", Params::dryMainShapeId, shapeTip);
+    drySidechainShape_ = makeToggle("Shape", Params::drySidechainShapeId, shapeTip);
+    attackKnob_ = makeKnob("Attack", Params::envAttackId, 0.1, 100.0);
+    releaseKnob_ = makeKnob("Release", Params::envReleaseId, 10.0, 2000.0);
+    linkKnob_ = makeKnob("Link", Params::envLinkId, 0.0, 100.0);
+    attackKnob_->slider.setTooltip(
+        "Envelope attack: the time a rising step takes to reach 63.2 % (1 - 1/e) of its final value.");
+    releaseKnob_->slider.setTooltip(
+        "Envelope release: the time a falling step takes to cover 63.2 % (1 - 1/e) of the way down. Very short "
+        "releases follow single cycles of bass content and can distort it.");
+    linkKnob_->slider.setTooltip(
+        "0 %: each channel follows its own envelope, so the dry signal takes on the wet signal's left/right shape. "
+        "100 %: both channels follow one shared envelope (the louder channel's), so the dry signal keeps its "
+        "stereo position.");
+    for (auto* k : {attackKnob_.get(), releaseKnob_.get(), linkKnob_.get()}) {
+        addAndMakeVisible(k->label);
+        addAndMakeVisible(k->slider);
+    }
+    attackKnob_->slider.setComponentID(Params::envAttackId);
+    releaseKnob_->slider.setComponentID(Params::envReleaseId);
+    linkKnob_->slider.setComponentID(Params::envLinkId);
+
+    setSize(720, 600);
+}
+
+std::unique_ptr<PluginEditor::Knob> PluginEditor::makeFader(const juce::String& labelText, const juce::String& paramId,
+                                                             const juce::String& tip) {
+    auto k = std::make_unique<Knob>();
+    k->label.setText(labelText, juce::dontSendNotification);
+    k->label.setJustificationType(juce::Justification::centred);
+    k->slider.setSliderStyle(juce::Slider::LinearVertical);
+    k->slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 72, 18);
+    k->slider.setTooltip(tip);
+    k->slider.setComponentID(paramId);
+    // The range, skew and "-inf dB" text all come from the parameter through the attachment.
+    k->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, paramId,
+                                                                                           k->slider);
+    addAndMakeVisible(k->label);
+    addAndMakeVisible(k->slider);
+    return k;
+}
+
+std::unique_ptr<PluginEditor::Toggle> PluginEditor::makeToggle(const juce::String& text, const juce::String& paramId,
+                                                               const juce::String& tip) {
+    auto t = std::make_unique<Toggle>();
+    t->button.setButtonText(text);
+    t->button.setTooltip(tip);
+    t->button.setComponentID(paramId);
+    t->attachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, paramId,
+                                                                                          t->button);
+    addAndMakeVisible(t->button);
+    return t;
 }
 
 PluginEditor::~PluginEditor() { presetBox_.removeListener(this); }
@@ -107,6 +175,12 @@ void PluginEditor::paint(juce::Graphics& g) {
 
 void PluginEditor::resized() {
     auto area = getLocalBounds().reduced(12);
+    // v1.1: the Mix section takes the bottom 172 px (+ an 8 px gap). The 1.0 controls keep exactly the 696 x 396
+    // area they had in the 720 x 420 window, so none of them moves.
+    auto mixArea = area.removeFromBottom(172);
+    area.removeFromBottom(8);
+    layoutMixSection(mixArea);
+
     auto right = area.removeFromRight(190);
 
     auto header = area.removeFromTop(36);
@@ -141,4 +215,33 @@ void PluginEditor::resized() {
         layoutLabelled(d->label, d->box, row, false);
         right.removeFromTop(10);
     }
+}
+
+void PluginEditor::layoutMixSection(juce::Rectangle<int> bounds) {
+    auto mix = bounds.removeFromLeft(420);
+    bounds.removeFromLeft(10);
+    mixGroup_.setBounds(mix);
+    envelopeGroup_.setBounds(bounds);
+
+    // Faders: Wet | Dry Main + Shape | Dry Sidechain + Shape.
+    auto inner = mix.reduced(8).withTrimmedTop(10);
+    auto column = [&](int width) { return inner.removeFromLeft(width); };
+    auto layoutFader = [](Knob& k, juce::Rectangle<int> cell) {
+        k.label.setBounds(cell.removeFromTop(18));
+        k.slider.setBounds(cell);
+    };
+    // 404 px inside the group: Wet 80 | Dry Main 90 + Shape 72 | Dry Sidechain 90 + Shape 72.
+    layoutFader(*wetFader_, column(80));
+    auto mainCell = column(162);
+    layoutFader(*dryMainFader_, mainCell.removeFromLeft(90));
+    dryMainShape_->button.setBounds(mainCell.withSizeKeepingCentre(mainCell.getWidth() - 2, 24));
+    auto scCell = inner;
+    layoutFader(*drySidechainFader_, scCell.removeFromLeft(90));
+    drySidechainShape_->button.setBounds(scCell.withSizeKeepingCentre(scCell.getWidth() - 2, 24));
+
+    // Envelope knobs: Attack, Release, Link.
+    auto knobs = bounds.reduced(8).withTrimmedTop(10);
+    const int kw = knobs.getWidth() / 3;
+    for (auto* k : {attackKnob_.get(), releaseKnob_.get(), linkKnob_.get()})
+        layoutLabelled(k->label, k->slider, knobs.removeFromLeft(kw).reduced(2), true);
 }

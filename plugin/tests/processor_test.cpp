@@ -6,12 +6,14 @@
 // v1.1 adds the dry/wet mixer tests of docs/features/dry-wet-envelope.md section 10 (T1 and T3-T7; T2 lives in
 // mix_alignment_test, the follower unit tests in envelope_test).
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "../source/PluginEditor.h"
 #include "../source/PluginProcessor.h"
 #include "../source/Presets.h"
 #include "test_helpers.h"
@@ -327,6 +329,70 @@ int main() {
                   && std::abs(attMid - std::sqrt(0.1f * 100.0f)) < 0.01f && std::abs(relMid - std::sqrt(10.0f * 2000.0f)) < 0.1f
                   && hints == 8;
         if (!ok) { std::printf("  FAIL: a v1.1 parameter convention does not hold\n"); ++failures; }
+    }
+
+    // --- v1.1 editor: Mix section fits, nothing overlaps, every new control is attached (feature spec 9.1) ---
+    {
+        SpectralMorphAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        std::unique_ptr<juce::AudioProcessorEditor> ed(proc.createEditor());
+        const auto edBounds = ed->getLocalBounds();
+        bool ok = ed->getWidth() == 720 && ed->getHeight() == 600;
+        // Every visible control (not labels or group frames) inside the window and overlapping no other control.
+        std::vector<juce::Component*> controls;
+        for (auto* c : ed->getChildren())
+            if (c->isVisible() && dynamic_cast<juce::GroupComponent*>(c) == nullptr && dynamic_cast<juce::Label*>(c) == nullptr
+                && dynamic_cast<juce::TooltipWindow*>(c) == nullptr)
+                controls.push_back(c);
+        int overlaps = 0, outside = 0, oldMoved = 0;
+        for (size_t i = 0; i < controls.size(); ++i) {
+            if (!edBounds.contains(controls[i]->getBounds())) ++outside;
+            for (size_t j = i + 1; j < controls.size(); ++j)
+                if (controls[i]->getBounds().intersects(controls[j]->getBounds())) {
+                    std::printf("  overlap: %s / %s\n", controls[i]->getComponentID().toRawUTF8(), controls[j]->getComponentID().toRawUTF8());
+                    ++overlaps;
+                }
+            // 1.0 controls (no v1.1 parameter ID) stay inside the 1.0 area: 12 px margin + 396 px.
+            if (controls[i]->getComponentID().isEmpty() && controls[i]->getBottom() > 12 + 396) ++oldMoved;
+        }
+        // Attachments, both directions.
+        int attached = 0;
+        const char* ids[] = {Params::wetLevelId, Params::dryMainLevelId, Params::drySidechainLevelId, Params::dryMainShapeId,
+                             Params::drySidechainShapeId, Params::envAttackId, Params::envReleaseId, Params::envLinkId};
+        const float probe[] = {-12.0f, -3.0f, 2.5f, 1.0f, 1.0f, 20.0f, 600.0f, 35.0f};
+        for (size_t i = 0; i < 8; ++i) {
+            auto* c = ed->findChildWithID(ids[i]);
+            if (c == nullptr) { std::printf("  no control for %s\n", ids[i]); continue; }
+            setParam(proc, ids[i], probe[i]);
+            bool paramToUi = false, uiToParam = false;
+            if (auto* sl = dynamic_cast<juce::Slider*>(c)) {
+                paramToUi = std::abs(sl->getValue() - probe[i]) < 1e-3 * std::max(1.0f, std::abs(probe[i]));
+                sl->setValue(sl->getMinimum(), juce::sendNotificationSync);
+                uiToParam = std::abs(rawParam(proc, ids[i]) - (float) sl->getMinimum()) < 1e-4f;
+            } else if (auto* tb = dynamic_cast<juce::ToggleButton*>(c)) {
+                paramToUi = tb->getToggleState();
+                tb->setToggleState(false, juce::sendNotificationSync);
+                uiToParam = rawParam(proc, ids[i]) < 0.5f;
+            }
+            if (paramToUi && uiToParam) ++attached;
+            else std::printf("  %s: parameter -> control %s, control -> parameter %s\n", ids[i], paramToUi ? "ok" : "NO", uiToParam ? "ok" : "NO");
+        }
+        auto* wetSlider = dynamic_cast<juce::Slider*>(ed->findChildWithID(Params::wetLevelId));
+        const juce::String bottomText = wetSlider != nullptr ? wetSlider->getTextFromValue(wetSlider->getMinimum()) : juce::String();
+        std::printf("editor: %dx%d, %zu controls, %d outside, %d overlapping, %d 1.0 controls moved, %d/8 new controls "
+                    "attached both ways, Wet fader bottom reads \"%s\"\n", ed->getWidth(), ed->getHeight(), controls.size(),
+                    outside, overlaps, oldMoved, attached, bottomText.toRawUTF8());
+        ok = ok && outside == 0 && overlaps == 0 && oldMoved == 0 && attached == 8 && bottomText == "-inf dB";
+        if (!ok) { std::printf("  FAIL: editor layout or attachments\n"); ++failures; }
+        if (const char* png = std::getenv("SM_EDITOR_SNAPSHOT")) {
+            for (size_t i = 0; i < 8; ++i) setParam(proc, ids[i], probe[i]);
+            auto img = ed->createComponentSnapshot(edBounds, true, 2.0f);
+            juce::File f(png);
+            f.deleteFile();
+            juce::FileOutputStream os(f);
+            juce::PNGImageFormat().writeImageToStream(img, os);
+            std::printf("  snapshot written to %s\n", png);
+        }
     }
 
     // --- T1. Defaults are bit-identical to 1.0: crossvp::Engine run directly, one engine per channel ---
