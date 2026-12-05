@@ -63,6 +63,10 @@ private:
         std::array<std::unique_ptr<crossvp::Engine>, 2> engines;
         int numChannels = 0;
         crossvp::Config config;
+        // The set's input->output delay, read once from engines[0]->latency() in buildEngineSet() (every channel
+        // asserted equal). The dry taps read the ring at exactly this delay and nowhere else; it is never
+        // recomputed from the formula in the plugin (feature spec 5.2, item 1).
+        int latency = 0;
     };
 
     std::unique_ptr<EngineChannelSet> buildEngineSet(const crossvp::Config& cfg, int numChannels, int maxBlock) const;
@@ -92,6 +96,16 @@ private:
     void retireEngineSet(EngineChannelSet* old);
     void flushRetiredPending();
 
+    // v1.1 output mixer (feature spec sections 2-5, 8). Reads the parameters once per chunk.
+    using Smoother = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;
+    enum class GainMode { zero, unity, constant, ramp };   // per chunk: lets exact 0 and 1 skip the arithmetic
+    static GainMode modeOf(const Smoother& s);
+    void updateMixTargets();
+    void writeDryRing(int lane, const float* src, int n);
+    // Writes the chunk's output: wet (from wetBuffer_) and dry taps through the faders. `fading` selects the
+    // two-tap dry blend with the per-sample transition gain in fadeGain_.
+    void mixChunk(juce::AudioBuffer<float>& mainOut, int numCh, int start, int n, bool fading, int latFrom, int latTo);
+
     int currentProgram_ = 0;
 
     static constexpr int kGarbageSlots = 4;
@@ -119,8 +133,21 @@ private:
 
     // All allocated in prepareToPlay(), numChannels_ x maxBlockSize_ (never resized on the audio thread).
     juce::AudioBuffer<float> inputCopy_;
+    juce::AudioBuffer<float> wetBuffer_;   // engine output after the transition blend, before the Wet fader
     juce::AudioBuffer<float> fadeFromBuffer_, fadeToBuffer_;
+    juce::AudioBuffer<float> fadeGain_;    // 1 x maxBlockSize_: the transition gain g per sample of the chunk
     juce::AudioBuffer<float> silentSidechain_;
+
+    // One shared dry delay line, owned here rather than by an engine set so it never restarts at a reinit
+    // (feature spec 5.2, item 2). Lanes: 0/1 = main L/R, 2/3 = filtered sidechain L/R. Capacity is a power of
+    // two >= 2 * 8192 + maxBlockSize_ (item 3). Each chunk is written before any tap is read (item 4).
+    static constexpr int kDryLanes = 4;
+    juce::AudioBuffer<float> dryRing_;
+    int ringCapacity_ = 0;
+    int ringMask_ = 0;
+    int ringPos_ = 0;   // ring index of the first sample of the current chunk
+
+    Smoother wetGain_, dryMainGain_, drySidechainGain_;   // linear gain, 20 ms linear ramps
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectralMorphAudioProcessor)
 };

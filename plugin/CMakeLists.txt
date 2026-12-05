@@ -76,8 +76,15 @@ target_include_directories(processor_test PRIVATE source)
 # latency update, PluginProcessor.cpp run()); the shipped plugin targets do not get this definition.
 target_compile_definitions(processor_test PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
 
+# T2 of docs/features/dry-wet-envelope.md (dry/wet alignment over every window/overlap/transients setting).
+# Its own executable because it takes about two minutes (feature spec section 10).
+add_executable(mix_alignment_test tests/mix_alignment_test.cpp)
+target_link_libraries(mix_alignment_test PRIVATE SpectralMorph)
+target_include_directories(mix_alignment_test PRIVATE source)
+
 enable_testing()
 add_test(NAME processor_test COMMAND processor_test)
+add_test(NAME mix_alignment_test COMMAND mix_alignment_test)
 
 # Phase 7 ABX helper (spec 6, criterion 7): renders a WAV through the same AudioProcessor code the AU ships,
 # with no Logic/CoreAudio session needed. See plugin/tools/README.md.

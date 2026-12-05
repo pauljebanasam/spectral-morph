@@ -3,32 +3,21 @@
 // not: bus-to-engine channel wiring, the identity preset through the full processBlock() path, the "identical
 // sidechain = no sidechain" quirk (spec 5), latency reporting, state save/restore, a window-size change
 // crossfading without glitching, the Amp/Freq Balance macro push-through, and the 8 help-patch presets.
+// v1.1 adds the dry/wet mixer tests of docs/features/dry-wet-envelope.md section 10 (T1 and T3-T7; T2 lives in
+// mix_alignment_test, the follower unit tests in envelope_test).
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <functional>
-#include <random>
+#include <utility>
 #include <vector>
 
 #include "../source/PluginProcessor.h"
 #include "../source/Presets.h"
+#include "test_helpers.h"
+
+using namespace testutil;
 
 namespace {
-
-double residualDb(const std::vector<float>& ref, const std::vector<float>& test, size_t a, size_t b) {
-    double num = 0, den = 0;
-    for (size_t i = a; i < b && i < ref.size() && i < test.size(); ++i) {
-        double d = (double) ref[i] - (double) test[i];
-        num += d * d;
-        den += (double) ref[i] * ref[i];
-    }
-    return 10.0 * std::log10((num + 1e-30) / (den + 1e-30));
-}
-
-bool anyNonFinite(const std::vector<float>& v) {
-    for (float x : v) if (!std::isfinite(x)) return true;
-    return false;
-}
 
 // Runs `numBlocks` blocks of `blockSize` samples of a 440 Hz sine through `proc`, calling `beforeBlock` just
 // before each processBlock() (so a test can change parameters mid-stream). Returns the main-L input and
@@ -64,50 +53,6 @@ Histories runSine(SpectralMorphAudioProcessor& proc, int numBlocks, int blockSiz
         for (int i = 0; i < blockSize; ++i) h.out.push_back(buf.getSample(0, i));
     }
     return h;
-}
-
-// Stereo main + stereo sidechain test signal, one vector per channel (main L, main R, sc L, sc R).
-struct Signal { std::vector<float> ch[4]; size_t size() const { return ch[0].size(); } };
-
-Signal makeNoise(size_t n, unsigned seedMain, unsigned seedSc, float level = 0.25f) {
-    Signal s;
-    std::mt19937 rm(seedMain), rs(seedSc);
-    std::uniform_real_distribution<float> u(-level, level);
-    for (auto& c : s.ch) c.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        s.ch[0][i] = u(rm);
-        s.ch[1][i] = u(rm);
-        s.ch[2][i] = u(rs);
-        s.ch[3][i] = u(rs);
-    }
-    return s;
-}
-
-// Runs `sig` through `proc` in host blocks of `blockSize` (the last one may be shorter). Returns the two output
-// channels. `beforeBlock(sampleOffset)` runs before each block.
-struct Stereo { std::vector<float> l, r; };
-
-Stereo runSignal(SpectralMorphAudioProcessor& proc, const Signal& sig, int blockSize,
-                 const std::function<void(size_t)>& beforeBlock = {}) {
-    Stereo out;
-    out.l.resize(sig.size());
-    out.r.resize(sig.size());
-    juce::AudioBuffer<float> buf(4, blockSize);
-    juce::MidiBuffer midi;
-    for (size_t pos = 0; pos < sig.size(); pos += (size_t) blockSize) {
-        const int n = (int) std::min<size_t>((size_t) blockSize, sig.size() - pos);
-        if (beforeBlock) beforeBlock(pos);
-        buf.setSize(4, n, false, false, true);
-        for (int c = 0; c < 4; ++c) std::memcpy(buf.getWritePointer(c), sig.ch[c].data() + pos, sizeof(float) * (size_t) n);
-        proc.processBlock(buf, midi);
-        std::memcpy(out.l.data() + pos, buf.getReadPointer(0), sizeof(float) * (size_t) n);
-        std::memcpy(out.r.data() + pos, buf.getReadPointer(1), sizeof(float) * (size_t) n);
-    }
-    return out;
-}
-
-bool bitEqual(const std::vector<float>& a, const std::vector<float>& b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), sizeof(float) * a.size()) == 0;
 }
 
 }  // namespace
@@ -273,6 +218,94 @@ int main() {
         bool same = bitEqual(a.l, b.l) && bitEqual(a.r, b.r);
         std::printf("oversized host block (20000 vs 512): %s\n", same ? "bit-identical" : "DIFFERENT");
         if (!same) { std::printf("  FAIL: chunked processing changed the output\n"); ++failures; }
+    }
+
+    // --- v1.1 parameter conventions (feature spec section 3) ---
+    {
+        SpectralMorphAudioProcessor proc;
+        auto* wet = dynamic_cast<juce::RangedAudioParameter*>(proc.apvts.getParameter(Params::wetLevelId));
+        auto* att = dynamic_cast<juce::RangedAudioParameter*>(proc.apvts.getParameter(Params::envAttackId));
+        auto* rel = dynamic_cast<juce::RangedAudioParameter*>(proc.apvts.getParameter(Params::envReleaseId));
+        const float pos0dB = wet->convertTo0to1(0.0f);
+        const juce::String bottomText = wet->getText(0.0f, 32);
+        const float parsedInf = wet->convertFrom0to1(wet->getValueForText("-inf"));
+        const float gain0 = Params::levelDbToGain(0.0f), gainInf = Params::levelDbToGain(Params::levelMinDb);
+        const float attMid = att->convertFrom0to1(0.5f), relMid = rel->convertFrom0to1(0.5f);
+        int hints = 0;
+        for (auto* p : proc.getParameters()) hints += p->getVersionHint() == 2 ? 1 : 0;
+        std::printf("params: 0 dB at %.4f of travel; bottom shows \"%s\"; \"-inf\" parses to %.1f dB; gain(0 dB)=%.9g, "
+                    "gain(-inf)=%g; attack mid %.3f ms, release mid %.1f ms; %d parameters with version hint 2\n",
+                    pos0dB, bottomText.toRawUTF8(), parsedInf, gain0, gainInf, attMid, relMid, hints);
+        bool ok = std::abs(pos0dB - 0.75f) < 0.005f && bottomText == "-inf dB" && juce::exactlyEqual(parsedInf, Params::levelMinDb)
+                  && juce::exactlyEqual(gain0, 1.0f) && juce::exactlyEqual(gainInf, 0.0f)
+                  && std::abs(attMid - std::sqrt(0.1f * 100.0f)) < 0.01f && std::abs(relMid - std::sqrt(10.0f * 2000.0f)) < 0.1f
+                  && hints == 8;
+        if (!ok) { std::printf("  FAIL: a v1.1 parameter convention does not hold\n"); ++failures; }
+    }
+
+    // --- T1. Defaults are bit-identical to 1.0: crossvp::Engine run directly, one engine per channel ---
+    const Signal t1sig = makeNoise(60000, 21, 22);
+    Stereo t1IdentityRef;
+    for (int presetIdx : {0, 2}) {
+        SpectralMorphAudioProcessor proc;
+        proc.setCurrentProgram(presetIdx);
+        proc.prepareToPlay(sr, blockSize);
+        auto out = runSignal(proc, t1sig, blockSize);
+        auto ref = runEngineDirect(proc, t1sig, blockSize);
+        if (presetIdx == 0) t1IdentityRef = ref;
+        bool same = bitEqual(out.l, ref.l) && bitEqual(out.r, ref.r);
+        double rms = 0;
+        for (float v : out.l) rms += (double) v * v;
+        rms = 10.0 * std::log10(rms / (double) out.l.size() + 1e-30);
+        std::printf("T1 defaults, preset %d: %s vs crossvp::Engine direct (%zu samples x 2 ch, output %.1f dB RMS)\n",
+                    presetIdx + 1, same ? "memcmp-equal" : "DIFFERENT", out.l.size(), rms);
+        if (!same) { std::printf("  FAIL: default settings are not bit-identical to 1.0\n"); ++failures; }
+    }
+
+    // --- T7. Loading a 1.0 session: state with only the 1.0 parameters, into an instance whose new
+    //         parameters were changed first. New parameters must come back at their defaults. ---
+    {
+        SpectralMorphAudioProcessor proc;
+        setParam(proc, Params::wetLevelId, -10.0f);
+        setParam(proc, Params::dryMainLevelId, 0.0f);
+        setParam(proc, Params::drySidechainLevelId, -3.0f);
+        setParam(proc, Params::dryMainShapeId, 1.0f);
+        setParam(proc, Params::drySidechainShapeId, 1.0f);
+        setParam(proc, Params::envAttackId, 50.0f);
+        setParam(proc, Params::envReleaseId, 500.0f);
+        setParam(proc, Params::envLinkId, 70.0f);
+        juce::XmlElement xml("PARAMS");
+        const std::pair<const char*, double> v10[] = {
+            {Params::ampLeftId, 1.0}, {Params::freqLeftId, 1.0}, {Params::ampRightId, 0.0}, {Params::freqRightId, 0.0},
+            {Params::qFactorId, 0.0}, {Params::qExponentId, 0.5}, {Params::phaseSyncId, 0.5},
+            {Params::transientsId, 0.0}, {Params::ampBalanceId, 0.0}, {Params::freqBalanceId, 0.0},
+            {Params::windowSizeId, 2.0}, {Params::fftOverId, 0.0}, {Params::overlapId, 2.0}};
+        for (auto [id, v] : v10) {
+            auto* e = xml.createNewChildElement("PARAM");
+            e->setAttribute("id", id);
+            e->setAttribute("value", v);
+        }
+        juce::MemoryBlock state;
+        juce::AudioProcessor::copyXmlToBinary(xml, state);
+        proc.setStateInformation(state.getData(), (int) state.getSize());
+        bool allDefault = true;
+        for (const char* id : {Params::wetLevelId, Params::dryMainLevelId, Params::drySidechainLevelId,
+                               Params::dryMainShapeId, Params::drySidechainShapeId, Params::envAttackId,
+                               Params::envReleaseId, Params::envLinkId}) {
+            auto* p = dynamic_cast<juce::RangedAudioParameter*>(proc.apvts.getParameter(id));
+            float want = p->convertFrom0to1(p->getDefaultValue());
+            float got = rawParam(proc, id);
+            if (!juce::exactlyEqual(want, got)) {
+                std::printf("  T7: %s = %g after loading a 1.0 state, default is %g\n", id, got, want);
+                allDefault = false;
+            }
+        }
+        proc.prepareToPlay(sr, blockSize);
+        auto out = runSignal(proc, t1sig, blockSize);
+        bool same = bitEqual(out.l, t1IdentityRef.l) && bitEqual(out.r, t1IdentityRef.r);
+        std::printf("T7 1.0 session load: new parameters %s; output %s T1 reference\n",
+                    allDefault ? "all at defaults" : "NOT at defaults", same ? "memcmp-equal to" : "DIFFERENT from");
+        if (!allDefault || !same) { std::printf("  FAIL: 1.0 session did not load as 1.0\n"); ++failures; }
     }
 
     std::printf(failures == 0 ? "ALL PASS\n" : "%d FAILURE(S)\n", failures);

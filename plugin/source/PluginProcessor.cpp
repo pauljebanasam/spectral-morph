@@ -107,6 +107,10 @@ std::unique_ptr<SpectralMorphAudioProcessor::EngineChannelSet> SpectralMorphAudi
         set->engines[(size_t) ch]->prepare(cfg, maxBlock);
         set->engines[(size_t) ch]->setParams(liveParams());
     }
+    set->latency = set->engines[0]->latency();
+    for (int ch = 1; ch < numChannels; ++ch) jassert(set->engines[(size_t) ch]->latency() == set->latency);
+    // The dry ring must hold the largest tap plus one chunk (feature spec 5.2, item 3).
+    jassert(set->latency + maxBlock <= ringCapacity_);
     return set;
 }
 
@@ -129,14 +133,31 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     numChannels_ = std::max(1, getMainBusNumInputChannels());
 
     inputCopy_.setSize(numChannels_, maxBlockSize_);
+    wetBuffer_.setSize(numChannels_, maxBlockSize_);
     fadeFromBuffer_.setSize(numChannels_, maxBlockSize_);
     fadeToBuffer_.setSize(numChannels_, maxBlockSize_);
+    fadeGain_.setSize(1, maxBlockSize_);
     silentSidechain_.setSize(1, maxBlockSize_);
     silentSidechain_.clear();
 
+    // Dry ring: next power of two >= 2 * largest window + maxBlockSize_. 2 * window bounds the largest latency
+    // (8192 + ceil(8192/3) + 8192/8 + 1 = 11948 < 16384), feature spec 5.2 item 3.
+    ringCapacity_ = juce::nextPowerOfTwo(2 * Params::windowSizeChoices.getLast() + maxBlockSize_);
+    ringMask_ = ringCapacity_ - 1;
+    ringPos_ = 0;
+    dryRing_.setSize(kDryLanes, ringCapacity_);
+    dryRing_.clear();
+
+    // Every smoother starts at its target, so nothing ramps at start-up (feature spec section 3).
+    wetGain_.reset(sampleRate_, 0.02);
+    dryMainGain_.reset(sampleRate_, 0.02);
+    drySidechainGain_.reset(sampleRate_, 0.02);
+    updateMixTargets();
+    for (auto* sm : {&wetGain_, &dryMainGain_, &drySidechainGain_}) sm->setCurrentAndTargetValue(sm->getTargetValue());
+
     auto cfg = configFromParams();
     auto fresh = buildEngineSet(cfg, numChannels_, maxBlockSize_);
-    setLatencySamples(fresh->engines[0]->latency());
+    setLatencySamples(fresh->latency);
 
     delete current_.exchange(fresh.release());
     delete incoming_.exchange(nullptr);
@@ -187,7 +208,7 @@ void SpectralMorphAudioProcessor::run() {
             return;
         }
         incoming_.store(raw);
-        juce::MessageManager::callAsync([this, lat = raw->engines[0]->latency()] { setLatencySamples(lat); });
+        juce::MessageManager::callAsync([this, lat = raw->latency] { setLatencySamples(lat); });
     }
 }
 
@@ -225,10 +246,12 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
                                                const juce::AudioBuffer<float>& scBus,
                                                juce::AudioBuffer<float>& mainOut, int numCh, int start, int n) {
     flushRetiredPending();
+    updateMixTargets();
 
-    // Snapshot the main input before engines overwrite the (possibly aliased) output buffer in place.
+    // 1. Snapshot the main input before anything writes the (possibly aliased) output buffer.
     for (int ch = 0; ch < numCh; ++ch) inputCopy_.copyFrom(ch, 0, mainIn, ch, start, n);
 
+    // 2. The filtered sidechain the engines receive (and the dry sidechain uses, feature spec section 2).
     std::array<const float*, 2> rightIn{};
     for (int ch = 0; ch < numCh; ++ch) {
         const float* sc = (scBus.getNumChannels() > ch) ? scBus.getReadPointer(ch, start) : nullptr;
@@ -236,6 +259,12 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
         // Treat a bit-identical sidechain as "no sidechain" so a nonzero x/y does not self-modulate.
         bool identical = sc != nullptr && std::memcmp(sc, inputCopy_.getReadPointer(ch), sizeof(float) * (size_t) n) == 0;
         rightIn[(size_t) ch] = (sc != nullptr && !identical) ? sc : silentSidechain_.getReadPointer(0);
+    }
+
+    // 3. Write main and filtered sidechain into the dry ring, before any tap is read.
+    for (int ch = 0; ch < numCh; ++ch) {
+        writeDryRing(ch, inputCopy_.getReadPointer(ch), n);
+        writeDryRing(2 + ch, rightIn[(size_t) ch], n);
     }
 
     // Pick up a ready reinit at a chunk boundary and start its crossfade. Not while a retired set is still
@@ -251,12 +280,16 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
         }
     }
 
-    if (!isFading_) {
+    // 4. Run the engine set(s) into wetBuffer_, blending two sets during a transition.
+    const bool fading = isFading_;
+    int latFrom = 0, latTo = 0;
+    if (!fading) {
         auto* set = current_.load();
         pushLiveParams(*set);
         for (int ch = 0; ch < numCh; ++ch)
             set->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
-                                                mainOut.getWritePointer(ch, start), n);
+                                                wetBuffer_.getWritePointer(ch), n);
+        latFrom = latTo = set->latency;
     } else {
         for (int ch = 0; ch < numCh; ++ch) {
             fadeFrom_->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
@@ -264,14 +297,26 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
             fadeTo_->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
                                                     fadeToBuffer_.getWritePointer(ch), n);
         }
+        float* gains = fadeGain_.getWritePointer(0);
         for (int i = 0; i < n; ++i) {
             float g = crossfadeLength_ > 0
                           ? 1.0f - (float) std::max(0, crossfadeRemaining_ - i) / (float) crossfadeLength_
                           : 1.0f;
+            gains[i] = g;
             for (int ch = 0; ch < numCh; ++ch)
-                mainOut.getWritePointer(ch, start)[i] = (1.0f - g) * fadeFromBuffer_.getReadPointer(ch)[i]
-                                                       + g * fadeToBuffer_.getReadPointer(ch)[i];
+                wetBuffer_.getWritePointer(ch)[i] = (1.0f - g) * fadeFromBuffer_.getReadPointer(ch)[i]
+                                                   + g * fadeToBuffer_.getReadPointer(ch)[i];
         }
+        latFrom = fadeFrom_->latency;
+        latTo = fadeTo_->latency;
+    }
+
+    // 5. Faders and dry taps into the output.
+    mixChunk(mainOut, numCh, start, n, fading, latFrom, latTo);
+
+    // 6. Advance the ring, then finish the transition if it has run its course.
+    ringPos_ = (ringPos_ + n) & ringMask_;
+    if (fading) {
         crossfadeRemaining_ -= n;
         if (crossfadeRemaining_ <= 0) {
             isFading_ = false;
@@ -279,6 +324,79 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
             auto* old = fadeFrom_;
             fadeFrom_ = fadeTo_ = nullptr;
             retireEngineSet(old);
+        }
+    }
+}
+
+SpectralMorphAudioProcessor::GainMode SpectralMorphAudioProcessor::modeOf(const Smoother& s) {
+    if (s.isSmoothing()) return GainMode::ramp;
+    const float v = s.getCurrentValue();
+    if (juce::exactlyEqual(v, 0.0f)) return GainMode::zero;
+    if (juce::exactlyEqual(v, 1.0f)) return GainMode::unity;
+    return GainMode::constant;
+}
+
+void SpectralMorphAudioProcessor::updateMixTargets() {
+    auto raw = [this](const char* id) { return apvts.getRawParameterValue(id)->load(); };
+    wetGain_.setTargetValue(Params::levelDbToGain(raw(Params::wetLevelId)));
+    dryMainGain_.setTargetValue(Params::levelDbToGain(raw(Params::dryMainLevelId)));
+    drySidechainGain_.setTargetValue(Params::levelDbToGain(raw(Params::drySidechainLevelId)));
+}
+
+void SpectralMorphAudioProcessor::writeDryRing(int lane, const float* src, int n) {
+    float* dst = dryRing_.getWritePointer(lane);
+    const int first = std::min(n, ringCapacity_ - ringPos_);
+    std::memcpy(dst + ringPos_, src, sizeof(float) * (size_t) first);
+    if (first < n) std::memcpy(dst, src + first, sizeof(float) * (size_t) (n - first));
+}
+
+void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, int numCh, int start, int n,
+                                           bool fading, int latFrom, int latTo) {
+    const GainMode wetMode = modeOf(wetGain_);
+    const GainMode mainMode = modeOf(dryMainGain_);
+    const GainMode scMode = modeOf(drySidechainGain_);
+
+    // Fast path (feature spec 8.4): at the default settings the output is the wet signal, bit for bit as in 1.0.
+    // Multiplying by 1 and adding 0 would not be enough (-0.0f + 0.0f == +0.0f).
+    if (wetMode == GainMode::unity && mainMode == GainMode::zero && scMode == GainMode::zero) {
+        for (int ch = 0; ch < numCh; ++ch) mainOut.copyFrom(ch, start, wetBuffer_, ch, 0, n);
+        return;
+    }
+
+    const float* gains = fadeGain_.getReadPointer(0);
+    // Dry tap for sample i of the chunk: the ring read at exactly the active set's latency; during a transition
+    // the two sets' taps blended with the same g as the wet signal (feature spec 6.2).
+    auto tap = [&](int lane, int i) -> float {
+        const float* r = dryRing_.getReadPointer(lane);
+        const int pos = ringPos_ + i;
+        const float a = r[(pos - latFrom) & ringMask_];
+        if (!fading) return a;
+        const float g = gains[i];
+        const float b = r[(pos - latTo) & ringMask_];
+        if (juce::exactlyEqual(g, 0.0f)) return a;
+        if (juce::exactlyEqual(g, 1.0f)) return b;
+        return (1.0f - g) * a + g * b;
+    };
+
+    for (int i = 0; i < n; ++i) {
+        const float wg = wetMode == GainMode::ramp ? wetGain_.getNextValue() : wetGain_.getCurrentValue();
+        const float mg = mainMode == GainMode::ramp ? dryMainGain_.getNextValue() : dryMainGain_.getCurrentValue();
+        const float sg = scMode == GainMode::ramp ? drySidechainGain_.getNextValue() : drySidechainGain_.getCurrentValue();
+        for (int ch = 0; ch < numCh; ++ch) {
+            // Sum only the terms that contribute; a steady gain of exactly 1 skips its multiply, so a single
+            // unity term passes bit-exactly.
+            float acc = 0.0f;
+            bool any = false;
+            auto add = [&](GainMode m, float gain, float x) {
+                if (m == GainMode::zero) return;
+                const float v = m == GainMode::unity ? x : gain * x;
+                acc = any ? acc + v : v;
+                any = true;
+            };
+            add(wetMode, wg, wetBuffer_.getReadPointer(ch)[i]);
+            if (mainMode != GainMode::zero) add(mainMode, mg, tap(ch, i));
+            if (scMode != GainMode::zero) add(scMode, sg, tap(2 + ch, i));
+            mainOut.getWritePointer(ch, start)[i] = acc;
         }
     }
 }
@@ -310,8 +428,26 @@ void SpectralMorphAudioProcessor::getStateInformation(juce::MemoryBlock& destDat
 }
 
 void SpectralMorphAudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
-    if (auto xml = getXmlFromBinary(data, sizeInBytes))
-        apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr) return;
+    auto incoming = juce::ValueTree::fromXml(*xml);
+    // A parameter missing from the incoming state (e.g. one added after the version that saved it) is set to
+    // its default. AudioProcessorValueTreeState::replaceState alone would leave it at its current value, so
+    // recalling a 1.0 setting into an instance with Dry Main up would leave the dry signal up (decision, Paul,
+    // 2026-12-05; feature spec T7). The child type and property names are copied from our own state tree.
+    if (incoming.hasType(apvts.state.getType()) && apvts.state.getNumChildren() > 0) {
+        const auto childType = apvts.state.getChild(0).getType();
+        static const juce::Identifier idProp("id"), valueProp("value");
+        for (auto* param : getParameters()) {
+            auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param);
+            if (ranged == nullptr || incoming.getChildWithProperty(idProp, ranged->paramID).isValid()) continue;
+            juce::ValueTree child(childType);
+            child.setProperty(idProp, ranged->paramID, nullptr);
+            child.setProperty(valueProp, ranged->convertFrom0to1(ranged->getDefaultValue()), nullptr);
+            incoming.appendChild(child, nullptr);
+        }
+    }
+    apvts.replaceState(incoming);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new SpectralMorphAudioProcessor(); }
