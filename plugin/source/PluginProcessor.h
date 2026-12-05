@@ -33,6 +33,12 @@ public:
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    // Latency-compensated bypass (feature spec section 7). JUCE 8.0.17's AU wrapper calls this when the host sets
+    // kAudioUnitProperty_BypassEffect and getBypassParameter() is nullptr (juce_audio_plugin_client_AU_1.mm,
+    // processBlock()), so the plugin declares no bypass parameter. Output = the dry main signal delayed by
+    // exactly L; the engines, the dry ring and the follower keep running, so un-bypassing is seamless.
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlockBypassed;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -100,9 +106,9 @@ private:
     // The audio callback. processBlock() (and, from v1.1, processBlockBypassed()) both land here; the host block
     // is processed in chunks of at most maxBlockSize_ so every buffer allocated in prepareToPlay() always
     // suffices, whatever block size the host passes (docs/features/dry-wet-envelope.md section 8).
-    void processInternal(juce::AudioBuffer<float>& buffer);
+    void processInternal(juce::AudioBuffer<float>& buffer, bool bypassed);
     void processChunk(const juce::AudioBuffer<float>& mainIn, const juce::AudioBuffer<float>& scBus,
-                      juce::AudioBuffer<float>& mainOut, int numCh, int start, int n);
+                      juce::AudioBuffer<float>& mainOut, int numCh, int start, int n, bool bypassed);
     // Hands a finished engine set to the background thread for deletion. If every garbage slot is full it is
     // parked in retiredPending_ and retried on the next chunk, so the audio thread never frees memory.
     void retireEngineSet(EngineChannelSet* old);
@@ -116,7 +122,8 @@ private:
     void writeDryRing(int lane, const float* src, int n);
     // Writes the chunk's output: wet (from wetBuffer_) and dry taps through the faders. `fading` selects the
     // two-tap dry blend with the per-sample transition gain in fadeGain_.
-    void mixChunk(juce::AudioBuffer<float>& mainOut, int numCh, int start, int n, bool fading, int latFrom, int latTo);
+    void mixChunk(juce::AudioBuffer<float>& mainOut, int numCh, int start, int n, bool fading, int latFrom, int latTo,
+                  bool bypassed);
 
     int currentProgram_ = 0;
 
@@ -171,6 +178,8 @@ private:
     Smoother wetGain_, dryMainGain_, drySidechainGain_;   // linear gain, 20 ms linear ramps
     Smoother shapeMain_, shapeSidechain_;                 // shape amount s, 0 <-> 1 over 10 ms (feature spec 4.4)
     Smoother link_;                                       // k = envLink / 100, 20 ms linear ramp
+    Smoother bypass_;                                     // b: 0 = processed, 1 = bypassed; 20 ms linear ramp
+    bool bypassSnapPending_ = true;   // the first callback after prepareToPlay sets b directly, without a ramp
 
     // Envelope follower on the wet signal (before its fader), per output channel (feature spec 4.1). Never
     // reset at an engine re-initialisation, so the envelope stays continuous through a window change.

@@ -156,6 +156,9 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     shapeMain_.reset(sampleRate_, 0.01);
     shapeSidechain_.reset(sampleRate_, 0.01);
     link_.reset(sampleRate_, 0.02);
+    bypass_.reset(sampleRate_, 0.02);
+    bypass_.setCurrentAndTargetValue(0.0f);
+    bypassSnapPending_ = true;
     envelope_.reset();                       // detector state starts at 0 (feature spec 4.1)
     attackMs_ = releaseMs_ = -1.0f;          // force the coefficients to be computed for this sample rate
     updateMixTargets();
@@ -225,10 +228,14 @@ void SpectralMorphAudioProcessor::run() {
 void SpectralMorphAudioProcessor::handleAsyncUpdate() { setLatencySamples(pendingLatency_.load()); }
 
 void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
-    processInternal(buffer);
+    processInternal(buffer, false);
 }
 
-void SpectralMorphAudioProcessor::processInternal(juce::AudioBuffer<float>& buffer) {
+void SpectralMorphAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    processInternal(buffer, true);
+}
+
+void SpectralMorphAudioProcessor::processInternal(juce::AudioBuffer<float>& buffer, bool bypassed) {
     juce::ScopedNoDenormals noDenormals;
 
     // Request a reinit if a window/fftover/overlap/transients parameter differs from the config last requested.
@@ -251,14 +258,15 @@ void SpectralMorphAudioProcessor::processInternal(juce::AudioBuffer<float>& buff
     const int numCh = std::min(numChannels_, mainOut.getNumChannels());
 
     for (int start = 0; start < numSamples; start += maxBlockSize_)
-        processChunk(mainIn, scBus, mainOut, numCh, start, std::min(maxBlockSize_, numSamples - start));
+        processChunk(mainIn, scBus, mainOut, numCh, start, std::min(maxBlockSize_, numSamples - start), bypassed);
 
     for (int ch = numCh; ch < mainOut.getNumChannels(); ++ch) mainOut.clear(ch, 0, numSamples);
 }
 
 void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& mainIn,
                                                const juce::AudioBuffer<float>& scBus,
-                                               juce::AudioBuffer<float>& mainOut, int numCh, int start, int n) {
+                                               juce::AudioBuffer<float>& mainOut, int numCh, int start, int n,
+                                               bool bypassed) {
     flushRetiredPending();
     updateMixTargets();
 
@@ -332,7 +340,7 @@ void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& m
     }
 
     // 5. Faders and dry taps into the output.
-    mixChunk(mainOut, numCh, start, n, fading, latFrom, latTo);
+    mixChunk(mainOut, numCh, start, n, fading, latFrom, latTo, bypassed);
 
     // 6. Advance the ring, then finish the transition if it has run its course.
     ringPos_ = (ringPos_ + n) & ringMask_;
@@ -382,7 +390,15 @@ void SpectralMorphAudioProcessor::writeDryRing(int lane, const float* src, int n
 }
 
 void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, int numCh, int start, int n,
-                                           bool fading, int latFrom, int latTo) {
+                                           bool fading, int latFrom, int latTo, bool bypassed) {
+    // Bypass ramp target for this chunk; the first chunk after prepareToPlay jumps straight to it.
+    if (bypassSnapPending_) {
+        bypass_.setCurrentAndTargetValue(bypassed ? 1.0f : 0.0f);
+        bypassSnapPending_ = false;
+    } else {
+        bypass_.setTargetValue(bypassed ? 1.0f : 0.0f);
+    }
+    const GainMode bypassMode = modeOf(bypass_);
     const GainMode wetMode = modeOf(wetGain_);
     const GainMode mainMode = modeOf(dryMainGain_);
     const GainMode scMode = modeOf(drySidechainGain_);
@@ -395,7 +411,8 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
     // Fast path (feature spec 8.4): at the default settings the output is the wet signal, bit for bit as in 1.0.
     // Multiplying by 1 and adding 0 would not be enough (-0.0f + 0.0f == +0.0f). The follower still tracks the
     // wet signal and the shape/link ramps still advance, so raising a dry fader later starts from current state.
-    if (wetMode == GainMode::unity && mainMode == GainMode::zero && scMode == GainMode::zero) {
+    if (bypassMode == GainMode::zero && wetMode == GainMode::unity && mainMode == GainMode::zero
+        && scMode == GainMode::zero) {
         for (int ch = 0; ch < numCh; ++ch) mainOut.copyFrom(ch, start, wetBuffer_, ch, 0, n);
         for (int i = 0; i < n; ++i) {
             for (int c = 0; c < envCh; ++c) w[c] = wetBuffer_.getReadPointer(c)[i];
@@ -421,6 +438,18 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
         if (juce::exactlyEqual(g, 1.0f)) return b;
         return (1.0f - g) * a + g * b;
     };
+    // Steady bypass (feature spec 7): the output is the dry main tap, unshaped and at unity, so it equals the input
+    // delayed by L bit for bit. The follower keeps tracking the wet signal and every ramp keeps advancing.
+    if (bypassMode == GainMode::unity) {
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < envCh; ++c) w[c] = wetBuffer_.getReadPointer(c)[i];
+            envelope_.track(w, envCh);
+            for (int ch = 0; ch < numCh; ++ch) mainOut.getWritePointer(ch, start)[i] = tap(ch, i);
+        }
+        for (auto* sm : {&wetGain_, &dryMainGain_, &drySidechainGain_, &shapeMain_, &shapeSidechain_, &link_}) sm->skip(n);
+        return;
+    }
+
     // Shape gain S = (1 - s) + s * G (feature spec 4.4). Shape off and steady: the dry signal passes untouched.
     auto shape = [](GainMode m, float s, float G, float x) {
         if (m == GainMode::zero) return x;
@@ -436,6 +465,7 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
         const float sM = shapeMainMode == GainMode::ramp ? shapeMain_.getNextValue() : shapeMain_.getCurrentValue();
         const float sS = shapeScMode == GainMode::ramp ? shapeSidechain_.getNextValue() : shapeSidechain_.getCurrentValue();
         const double k = linkRamp ? (double) link_.getNextValue() : (double) link_.getCurrentValue();
+        const float b = bypassMode == GainMode::ramp ? bypass_.getNextValue() : 0.0f;
 
         // Follower and Link for this sample, from the wet signal before its fader (feature spec 4.1).
         for (int c = 0; c < envCh; ++c) w[c] = wetBuffer_.getReadPointer(c)[i];
@@ -456,6 +486,8 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
             add(wetMode, wg, wetBuffer_.getReadPointer(ch)[i]);
             if (mainMode != GainMode::zero) add(mainMode, mg, shape(shapeMainMode, sM, Gc, tap(ch, i)));
             if (scMode != GainMode::zero) add(scMode, sg, shape(shapeScMode, sS, Gc, tap(2 + ch, i)));
+            // Switching ramp between the mix and the bypassed signal: out = (1 - b) * mix + b * dry main tap.
+            if (bypassMode == GainMode::ramp) acc = (1.0f - b) * acc + b * tap(ch, i);
             mainOut.getWritePointer(ch, start)[i] = acc;
         }
     }

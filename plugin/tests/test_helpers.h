@@ -50,8 +50,10 @@ inline Signal makeNoise(size_t n, unsigned seedMain, unsigned seedSc, float leve
 // channels. `beforeBlock(sampleOffset)` runs before each block.
 struct Stereo { std::vector<float> l, r; };
 
+// `bypassed(sampleOffset)`, if given, chooses processBlockBypassed() for that block.
 inline Stereo runSignal(SpectralMorphAudioProcessor& proc, const Signal& sig, int blockSize,
-                 const std::function<void(size_t)>& beforeBlock = {}) {
+                 const std::function<void(size_t)>& beforeBlock = {},
+                 const std::function<bool(size_t)>& bypassed = {}) {
     Stereo out;
     out.l.resize(sig.size());
     out.r.resize(sig.size());
@@ -62,7 +64,8 @@ inline Stereo runSignal(SpectralMorphAudioProcessor& proc, const Signal& sig, in
         if (beforeBlock) beforeBlock(pos);
         buf.setSize(4, n, false, false, true);
         for (int c = 0; c < 4; ++c) std::memcpy(buf.getWritePointer(c), sig.ch[c].data() + pos, sizeof(float) * (size_t) n);
-        proc.processBlock(buf, midi);
+        if (bypassed && bypassed(pos)) proc.processBlockBypassed(buf, midi);
+        else proc.processBlock(buf, midi);
         std::memcpy(out.l.data() + pos, buf.getReadPointer(0), sizeof(float) * (size_t) n);
         std::memcpy(out.r.data() + pos, buf.getReadPointer(1), sizeof(float) * (size_t) n);
     }

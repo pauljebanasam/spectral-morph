@@ -456,6 +456,87 @@ int main() {
         if (!same || rms1 < -60.0) { std::printf("  FAIL: link 100 %% did not give identical channels\n"); ++failures; }
     }
 
+    // --- T6. Bypass, through processBlockBypassed() directly ---
+    {
+        const Signal sig = makeNoise(132300, 91, 92);
+        auto delayed = [&](size_t L, int ch) {
+            std::vector<float> v(sig.size(), 0.0f);
+            for (size_t i = L; i < sig.size(); ++i) v[i] = sig.ch[ch][i - L];
+            return v;
+        };
+        // (1) Steady bypass from the first block, with every other setting far from neutral: a cross preset, the
+        //     faders, shaping and Link all moved. Output must be the input delayed by L, bit for bit.
+        {
+            SpectralMorphAudioProcessor proc;
+            proc.setCurrentProgram(4);   // preset 5: 1 + product
+            setConfig(proc, 2048, 4.5, true);
+            setParam(proc, Params::wetLevelId, -3.0f);
+            setParam(proc, Params::dryMainLevelId, -6.0f);
+            setParam(proc, Params::drySidechainLevelId, 2.0f);
+            setParam(proc, Params::dryMainShapeId, 1.0f);
+            setParam(proc, Params::envLinkId, 40.0f);
+            proc.prepareToPlay(sr, blockSize);
+            const size_t L = (size_t) proc.getLatencySamples();
+            auto out = runSignal(proc, sig, blockSize, {}, [](size_t) { return true; });
+            bool same = bitEqual(out.l, delayed(L, 0)) && bitEqual(out.r, delayed(L, 1));
+            std::printf("T6 steady bypass (2048/4.5/transients, preset 5, faders/shape/link moved): output %s input "
+                        "delayed by L = %zu\n", same ? "memcmp-equal to" : "DIFFERENT from", L);
+            if (!same) { std::printf("  FAIL: steady bypass is not the input delayed by L\n"); ++failures; }
+        }
+        const size_t onAt = 44032, offAt = 88064;   // block-aligned toggle points (~1 s and ~2 s)
+        auto toggled = [&](size_t pos) { return pos >= onAt && pos < offAt; };
+        // (2) Ramp length: with Wet and both dry at -inf the mix is exactly silent, so out = b * dry tap exposes b.
+        {
+            SpectralMorphAudioProcessor proc;
+            setParam(proc, Params::wetLevelId, Params::levelMinDb);
+            proc.prepareToPlay(sr, blockSize);
+            const size_t L = (size_t) proc.getLatencySamples();
+            auto out = runSignal(proc, sig, blockSize, {}, toggled);
+            const auto want = delayed(L, 0);
+            size_t onDone = onAt, offDone = offAt;
+            while (onDone < offAt && !juce::exactlyEqual(out.l[onDone], want[onDone])) ++onDone;      // first sample with b = 1
+            while (offDone < out.l.size() && out.l[offDone] != 0.0f) ++offDone;   // first sample with b = 0
+            bool exactBetween = true, silentAfter = true;
+            for (size_t i = onDone; i < offAt; ++i) exactBetween = exactBetween && juce::exactlyEqual(out.l[i], want[i]);
+            for (size_t i = offDone; i < out.l.size(); ++i) silentAfter = silentAfter && out.l[i] == 0.0f;
+            const double onMs = 1000.0 * (double) (onDone - onAt) / sr, offMs = 1000.0 * (double) (offDone - offAt) / sr;
+            std::printf("T6 ramp: bypass on reaches b = 1 after %.2f ms, off reaches b = 0 after %.2f ms (want 20); "
+                        "exact while bypassed: %s, silent after: %s\n", onMs, offMs, exactBetween ? "yes" : "NO",
+                        silentAfter ? "yes" : "NO");
+            if (std::abs(onMs - 20.0) > 0.1 || std::abs(offMs - 20.0) > 0.1 || !exactBetween || !silentAfter) {
+                std::printf("  FAIL: bypass ramp is not 20 ms\n");
+                ++failures;
+            }
+        }
+        // (3) Toggle on and off with the identity preset at window 1024, then again at 8192 / overlap 8: no gap, and
+        //     the wet signal resumes after un-bypassing (the engines kept running).
+        for (int window : {1024, 8192}) {
+            SpectralMorphAudioProcessor proc;
+            setConfig(proc, window, window == 8192 ? 8.0 : 4.0, false);
+            proc.prepareToPlay(sr, blockSize);
+            const size_t L = (size_t) proc.getLatencySamples();
+            auto out = runSignal(proc, sig, blockSize, {}, toggled);
+            bool nonFinite = anyNonFinite(out.l) || anyNonFinite(out.r);
+            double worst = 1e9, steady = 0;
+            for (size_t i = L + 4096; i < onAt; ++i) steady += (double) out.l[i] * out.l[i];
+            steady /= (double) (onAt - L - 4096);
+            for (size_t a = onAt - 4410; a + 441 <= out.l.size(); a += 1) {
+                double e = 0;
+                for (size_t k = 0; k < 441; ++k) e += (double) out.l[a + k] * out.l[a + k];
+                worst = std::min(worst, 10.0 * std::log10(e / 441.0 / steady + 1e-30));
+            }
+            const auto want = delayed(L, 0);
+            const double resAfter = residualDb(want, out.l, offAt + 882, out.l.size());
+            std::printf("T6 toggle at window %d (L = %zu): worst 10 ms window %.2f dB re steady through both toggles; "
+                        "after un-bypass, output vs input delayed by L: %.1f dB%s\n", window, L, worst, resAfter,
+                        nonFinite ? ", NON-FINITE" : "");
+            if (worst < -4.0 || resAfter > -200.0 || nonFinite) {
+                std::printf("  FAIL: gap or misalignment around the bypass toggles\n");
+                ++failures;
+            }
+        }
+    }
+
     // --- T5. Engine transition (window 1024 -> 8192, overlap 8): (a) wet identity, (b) dry main ---
     {
         auto a = runTransition(sr, 0.0f, Params::levelMinDb, false);
