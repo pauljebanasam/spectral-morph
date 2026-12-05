@@ -1,6 +1,6 @@
 # spec.md: Cross-synthesis Audio Unit (clean-room re-creation of supervp.cross~)
 
-Version 1.0 · 2026-11-19 · Owner: Paul · Status: Phases 1–6 complete; Phase 7 (verify) in progress. **[v0.13] First A/B run on real material (§6 criterion 7) splits cleanly:** with one frequency source the engine matches the original to **−79.6 dB** with identical spectra, while the cases where both streams supply frequencies differ by 5–7 dB of spectral error — Q12 and the Phase Sync gap are the whole of the remaining distance. Also new: supervp.cross~ caps FFT oversampling (at window 8192 it refuses 4 and clamps to 3, §3.2/Q19), and its transient-mode latency at window 8192 does not follow the rule fitted at smaller windows (§3.4, Q20). The silence-rule defect found on 2026-11-18 is real but re-assessed: **supervp.cross~ itself needs a noise floor to behave on silent input** (Paul's Max for Live device), and a −120 dBFS floor makes both implementations agree to −83 dB. See section 4.9
+Version 1.1 · 2026-12-05 (1.0: 2026-11-19) · Owner: Paul · **[v1.1]** Adds an output mixer with envelope shaping of the dry signals, a latency-compensated bypass and a warm-up-then-fade engine transition (section 3.5; full specification in `docs/features/dry-wet-envelope.md`); at default settings the output is bit-identical to 1.0. Status at 1.0: Phases 1–6 complete; Phase 7 (verify) in progress. **[v0.13] First A/B run on real material (§6 criterion 7) splits cleanly:** with one frequency source the engine matches the original to **−79.6 dB** with identical spectra, while the cases where both streams supply frequencies differ by 5–7 dB of spectral error — Q12 and the Phase Sync gap are the whole of the remaining distance. Also new: supervp.cross~ caps FFT oversampling (at window 8192 it refuses 4 and clamps to 3, §3.2/Q19), and its transient-mode latency at window 8192 does not follow the rule fitted at smaller windows (§3.4, Q20). The silence-rule defect found on 2026-11-18 is real but re-assessed: **supervp.cross~ itself needs a noise floor to behave on silent input** (Paul's Max for Live device), and a −120 dBFS floor makes both implementations agree to −83 dB. See section 4.9
 
 This spec describes **what the plugin must do** and **what is known, measured, inferred or unknown** about how
 IRCAM's supervp.cross~ does it. Every claim carries a confidence tag and a source. Version 0.3 folds in the
@@ -15,7 +15,7 @@ Confidence tags:
 - `UNKNOWN`: not public and not yet measured. Round 2 measures it, or Phase 3 decides it as a design choice.
 - `DECISION`: a choice made for this project, not a fact about SuperVP.
 
-Changes from v0.2 are marked **[v0.3]**; round-2 results (197 further renders, IDs 201–397) are marked **[v0.4]**; the Phase 3 model fit is marked **[v0.5]**; the Phase 6 UI and presets are marked **[v0.8]**; Phase 7 verification is marked **[v0.9]**.
+Changes from v0.2 are marked **[v0.3]**; round-2 results (197 further renders, IDs 201–397) are marked **[v0.4]**; the Phase 3 model fit is marked **[v0.5]**; the Phase 6 UI and presets are marked **[v0.8]**; Phase 7 verification is marked **[v0.9]**; the 1.1 feature is marked **[v1.1]**.
 
 ---
 
@@ -180,6 +180,40 @@ overlap 8, fftover 3; `AB Tests/raw/ab_log.txt` and `outputs/ab_report.md`):
   the original, and it is why row 6 of the A/B report needs a +960 shift before the two sides line up. At
   windows up to 4096 the rule was measured directly and holds, so this affects window 8192 only (and possibly
   other untested large windows).
+
+### 3.5 Output mixer and envelope shaping **[v1.1]**
+
+`DECISION` (Paul, 2026-12-05). Capability work, not fidelity work: the original has no dry/wet control, so
+nothing here is checked against the renders; what is checked is that the defaults leave 1.0 untouched. The
+binding specification is `docs/features/dry-wet-envelope.md`; this section summarises it.
+
+| ID | Display name | Range | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `wetLevel` | Wet Level | −∞ to +6 dB | 0 dB | the cross-synthesis output |
+| `dryMainLevel` | Dry Main Level | −∞ to +6 dB | −∞ | the main input, delayed by the latency |
+| `drySidechainLevel` | Dry Sidechain Level | −∞ to +6 dB | −∞ | the filtered sidechain (as the engine receives it), delayed |
+| `dryMainShape` | Dry Main Shape | off / on | off | multiply the dry main signal by the wet signal's envelope |
+| `drySidechainShape` | Dry Sidechain Shape | off / on | off | the same for the dry sidechain signal |
+| `envAttack` | Envelope Attack | 0.1 to 100 ms | 5 ms | logarithmic |
+| `envRelease` | Envelope Release | 10 to 2000 ms | 150 ms | logarithmic; the 10 ms floor is deliberate |
+| `envLink` | Envelope Link | 0 to 100 % | 0 % | 0 = per channel, 100 = one shared envelope |
+
+- **Alignment rule.** Each dry signal is read from one shared delay line at exactly the active engine set's
+  `latency()`, stored once per set and never recomputed from the formula; no latency is added. `MEASURED`
+  (`mix_alignment_test`, section 5a): at every window × overlap × transients setting the dry signal lines up
+  with the wet signal at lag 0, and with transients off the identity preset nulls against the delayed dry
+  signal to −245 dB or better. This also confirms that the engine's reported latency (section 3.4) is the true
+  input→output delay through the plugin at every fractional overlap and non-power-of-two window, which had
+  only been measured at 1024/0/4 before.
+- **Envelope follower.** Per output channel, a peak detector on the wet signal before its fader, with separate
+  attack and release branches; τ is the time a step takes to cover 63.2 % (1 − 1/e) of the way. Link blends
+  each channel's envelope towards max(e_L, e_R); the gain is capped at 1, so shaping only attenuates.
+- **Defaults reproduce 1.0** bit for bit (`MEASURED`, T1), and a session saved with 1.0 loads with the new
+  parameters at their defaults (T7). Factory presets never change these parameters.
+- **Version hints.** The eight parameters use `ParameterID` version hint 2 (1.0's use 1). `KNOWN` (JUCE 8
+  `juce_AudioProcessorParameter.h`, "Rationale"): the AU wrapper sorts parameters by version hint, then by ID
+  hash, so the 1.0 parameters keep their indices and Logic's index-based automation still resolves. Verified in
+  the `auval` listing at 1.1.0: the 13 1.0 parameters come first, in their 1.0 order.
 
 ## 4. DSP spec (how it works)
 
@@ -416,15 +450,17 @@ stationary material is exact.
 | --- | --- |
 | Framework | JUCE 8 (free Starter tier; personal use), CMake build (`FetchContent`, pinned to 8.0.17-security), Xcode toolchain |
 | Format | AU v2 `.component`, type `aufx` (effect). Standalone app for debugging |
-| Product identity | **[v1.0]** Product name **"Spectral Morph"**; company/developer "Paul Jebanasam"; bundle ID `com.pauljebanasam.spectralmorph`; manufacturer code `Pjeb`, plugin code `Spmo`; version **1.0.0**, set once in `plugin/CMakeLists.txt` (`project(... VERSION)`, passed to `juce_add_plugin`) and shown in the UI next to the title via `JucePlugin_VersionString`. Renamed from "Crosswave" (code `Xwav`) at 1.0; the AU is a new identity, so a Logic project saved with the old plugin will not find it (no IRCAM or SuperVP names, section 2 rule 4) |
+| Product identity | **[v1.0]** Product name **"Spectral Morph"**; company/developer "Paul Jebanasam"; bundle ID `com.pauljebanasam.spectralmorph`; manufacturer code `Pjeb`, plugin code `Spmo`; version **1.0.0**, set once in `plugin/CMakeLists.txt` (`project(... VERSION)`, passed to `juce_add_plugin`) and shown in the UI next to the title via `JucePlugin_VersionString`. Renamed from "Crosswave" (code `Xwav`) at 1.0; the AU is a new identity, so a Logic project saved with the old plugin will not find it (no IRCAM or SuperVP names, section 2 rule 4). **[v1.1]** Version **1.1.0** (2026-12-05); manufacturer and plugin codes unchanged (`Pjeb`/`Spmo`), so Logic sessions saved with 1.0 find 1.1 |
 | Buses | **[v0.7]** Main: stereo in → stereo out, fixed (not mono — see below). Sidechain: stereo input bus named "Sidechain" (JUCE `withInput("Sidechain", stereo, true)`), may be disabled |
 | Logic sidechain quirks | Older Logic versions passed the main input as the sidechain when the menu was "None". Treat a bit-identical main/sidechain buffer as "no sidechain": feed silence to the engine's right stream for that block (`MEASURED` correct behaviour via `processor_test`, section 5a) |
 | Latency | `setLatencySamples(window + hop [+ window/8 + 1 with transients])` (spec 3.4), updated whenever the window/fftover/overlap/transients parameters change, via the background-thread reinit below |
-| Non-automatable parameter changes | **[v0.7]** `processBlock` never allocates, locks or does file I/O. A background `juce::Thread` builds a whole new engine pair off the audio thread when window size, FFT oversampling, overlap or transients change; the audio thread crossfades into it over ~50 ms via an atomic pointer handoff (no lock on the audio thread) |
+| Non-automatable parameter changes | **[v0.7]** `processBlock` never allocates, locks or does file I/O. A background `juce::Thread` builds a whole new engine pair off the audio thread when window size, FFT oversampling, overlap or transients change; the audio thread crossfades into it over ~50 ms via an atomic pointer handoff (no lock on the audio thread). **[v1.1] Superseded in part:** the crossfade now starts only after a warm-up (next row); and 1.0 in fact rebuilt the engine *twice* per change, now once (notes below) |
+| Engine transition **[v1.1]** | Warm up, then fade (`docs/features/dry-wet-envelope.md` §6). When a new set is picked up, the old set stays audible while the new one runs for W = L_new + window_new samples (its L_new samples of silence, then one window so every faded-in frame lies after the handoff); then g ramps 0 → 1 over 50 ms. The dry taps cross over with the same g, sample for sample. Two sets run for W + 50 ms, at most ≈ 0.5 s at 44.1 kHz. `MEASURED` (T5): 1.0 instead faded into 159 ms of exact silence at 1024 → 8192 / overlap 8 and then started abruptly |
+| Bypass **[v1.1]** | Latency-compensated. `processBlockBypassed` outputs the dry main signal delayed by exactly L (unshaped, unity gain; two-tap blended during a transition), ramping over 20 ms on each switch; engines, dry ring and envelope follower keep running, so un-bypassing is seamless. No bypass parameter is declared: `KNOWN` from the JUCE 8.0.17 AU wrapper source, which calls `processBlockBypassed` for the host's `kAudioUnitProperty_BypassEffect` only when `getBypassParameter()` is `nullptr` (`PROVENANCE.md`). Whether Logic's bypass button uses that route is listening check L4 |
 | DSP thread | No allocation, locks or file I/O in `processBlock`. FFT via Apple Accelerate (vDSP), inherited from `engine/` |
 | State | All parameters saved with the Logic project (`AudioProcessorValueTreeState`, XML-serialised) |
 | Install | `~/Library/Audio/Plug-Ins/Components/` (automatic via `COPY_PLUGIN_AFTER_BUILD`); ad-hoc code signing is enough for personal use |
-| Validation | `auval -v aufx Spmo Pjeb` passes (`MEASURED`, 2026-11-19 at 1.0.0 under the new identity; previously `Xwav`, 2026-11-16, zero warnings). Paul has loaded and listened to the plugin in Logic |
+| Validation | `auval -v aufx Spmo Pjeb` passes (`MEASURED`, 2026-11-19 at 1.0.0 under the new identity; previously `Xwav`, 2026-11-16, zero warnings). Paul has loaded and listened to the plugin in Logic. **[v1.1]** Passes at 1.1.0 (`MEASURED`, 2026-12-05): 21 global parameters, all PASS, no warnings |
 
 Notes:
 
@@ -443,6 +479,20 @@ Notes:
 - **[v0.8]** `MEASURED`: a parameter that changes other parameters' values as a side effect must be flagged
   `AudioParameterFloatAttributes().withMeta(true)` or `auval` fails ("Parameter values are different since
   last set"). Found while implementing the balance macros above; fixed by flagging both as meta parameters.
+- **[v1.1]** *Latency reporting during a transition* (`docs/features/dry-wet-envelope.md` §6.4, left as is): the
+  new latency is still posted to the host at handoff, up to about 0.5 s before the audio actually switches to
+  it. Logic only applies latency changes at transport start, so this has no practical effect there.
+- **[v1.1]** `MEASURED` 1.0 defects found while testing the transition, fixed in 1.1 (`DECISION`, Paul,
+  2026-12-05; `PROVENANCE.md`): (a) `processBlock` re-posted the reinit request on every block until the fade
+  ended, so every change built and handed over a second identical engine set; requests are now posted only
+  when the config differs from the last one requested. (b) The latency update was posted with
+  `MessageManager::callAsync([this, …])`, which could run after the processor was destroyed; it now goes
+  through `juce::AsyncUpdater`, which is cancelled on destruction. Also: a retired engine set is never deleted on
+  the audio thread (parked and retried if the background thread's slots are full), and the per-block input-copy
+  allocation is gone.
+- **[v1.1]** State loading: a parameter missing from the loaded state is set to its default.
+  `AudioProcessorValueTreeState::replaceState` alone leaves it at its current value (`KNOWN`, JUCE source), so
+  recalling a 1.0 setting into an instance with a dry fader up would have left it up.
 
 ## 5a. Phase 5 verification **[v0.7]**
 
@@ -461,6 +511,21 @@ Notes:
 | All 8 presets (section 3.3) | each sets exactly the table's X/Y/x/y/q/e/phasesync; none touches window size |
 
 `auval -v aufx Xwav Pjeb` reports `AU VALIDATION SUCCEEDED` with no warnings.
+
+**[v1.1]** Tests of the output mixer, bypass and engine transition (`docs/features/dry-wet-envelope.md` §10), all
+`MEASURED` 2026-12-05 at 44.1 kHz; `processor_test` unless stated:
+
+| Check | Result |
+| --- | --- |
+| T1 Defaults bit-identical | `memcmp`-equal to `crossvp::Engine` run directly (one per channel) on stereo noise with different sidechain noise, presets 1 and 3, 60 000 samples. Also: the default `offline_render` output (preset 3, 2048/0/8) is byte-identical to the 1.0 binary's |
+| T2 Alignment matrix (`mix_alignment_test`, 126 s) | 476 configurations (17 windows × 7 overlaps × transients off/on × preset 1 vs dry main / preset 2 vs dry sidechain, fftover 0). Transients off: all 238 null to ≤ −245.4 dB. Transients on: 114 null to ≤ −245.6 dB; in 124 transient preservation makes the identity inexact (−44.4 to −7.9 dB) and the cross-correlation peak is at **lag 0 in every one** (peak r ≥ 0.910). No non-zero lag anywhere |
+| T3 Envelope follower (`envelope_test`, no JUCE) | Step responses after round(τ·fs) samples at 44.1/48/96 kHz: attack 0.6313–0.6330 (1–100 ms), release 0.6321 (10–2000 ms), all within 0.632 ± 0.002; discrete form exact to 2.2 × 10⁻¹⁶ incl. 0.1 ms; amplitude 4.0 → G = 1 exactly; Link 0 % keeps an undriven channel at exactly 0; Link 100 % gives identical gains = min(max(e_L, e_R), 1); Link 50 % the midpoint. Processor level, shape off: output `memcmp`-equal to the input delayed by L |
+| T4 Per-channel shaping | Link 0 %: R output exactly 0 from 9.98 ms after Shape is switched on (10 ms ramp) to the end; L output −30.3 dB RMS, every sample non-zero. Link 100 %: L and R `memcmp`-equal (−30.5 dB RMS) |
+| T5 Engine transition (1024 → 8192, overlap 8, noise) | **1.0 logic, run (a):** 7011 samples (159.0 ms) of exact silence from handoff+2205 (= L_new − 50 ms), worst 10 ms window −300 dB re steady state. **1.1:** worst 10 ms window −3.2 dB in both (a) wet identity and (b) dry main, at the crossfade midpoint; (a) vs (b) residual −236.6 dB through the whole transition; exactly one handoff per change; with transients on (informational) −3.6 dB |
+| T6 Bypass | Steady bypass `memcmp`-equal to the input delayed by L (2048/4.5/transients on, preset 5, every mixer setting moved); switching ramp 19.98 ms each way; toggling at window 1024 and 8192: worst 10 ms window −0.67 / −0.68 dB, output after un-bypass vs delayed input −218.9 / −233.5 dB |
+| T7 1.0 session load | State containing only the 1.0 parameters, loaded into an instance whose new parameters had all been moved: all eight back at their defaults, output `memcmp`-equal to T1's |
+| Editor | 720 × 600; no control outside the window or overlapping another; the 1.0 controls unmoved; all eight new controls attached in both directions; the faders read `-inf dB` at the bottom |
+| Oversized host block | A 20 000-sample block (processed in chunks of `maxBlockSize_`) gives output bit-identical to 512-sample blocks |
 
 ## 6. Verification and acceptance **[v0.3, v0.9]**
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SpectralMorphPlugin VERSION 1.0.0 LANGUAGES C CXX OBJC OBJCXX)
+project(SpectralMorphPlugin VERSION 1.1.0 LANGUAGES C CXX OBJC OBJCXX)
 
 if(NOT APPLE)
   message(FATAL_ERROR "This plugin targets Logic Pro on macOS only (spec.md section 1).")
@@ -29,7 +29,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine ${CMAKE_CURRENT_BINARY_DI
 # --- the plugin -----------------------------------------------------------------------------------------
 # No IRCAM or SuperVP names anywhere here (spec.md section 2, clean-room rule 4).
 juce_add_plugin(SpectralMorph
-  VERSION ${PROJECT_VERSION}          # 1.0.0 - also what the AU reports and the UI shows
+  VERSION ${PROJECT_VERSION}          # 1.1.0 - also what the AU reports and the UI shows
   COMPANY_NAME "Paul Jebanasam"
   BUNDLE_ID "com.pauljebanasam.spectralmorph"
   PLUGIN_MANUFACTURER_CODE Pjeb

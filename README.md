@@ -4,7 +4,7 @@ A spectral cross-synthesis Audio Unit for macOS. Two audio streams go in, one co
 amplitudes from one stream, its frequencies from the other, or any blend of the two, with optional transient
 preservation and phase synchronisation.
 
-**Version 1.0.0** · AU v2 effect, stereo, with a sidechain input · developer: Paul Jebanasam
+**Version 1.1.0** · AU v2 effect, stereo, with a sidechain input · developer: Paul Jebanasam
 
 It is a phase vocoder working in amplitude/frequency representation. Both inputs are analysed with the same
 short-time Fourier transform. For every frequency bin, the amplitude and the instantaneous frequency are mixed
@@ -19,6 +19,12 @@ Fre(out) = Y·Fre(A) + y·Fre(B)
 The two balance macros in the UI drive those four weights; the rest of the controls set the product term, the
 phase synchronisation width, the transient switch, and the analysis geometry (window, FFT oversampling,
 overlap).
+
+Since 1.1, an output mixer blends the cross-synthesis with the two inputs: Wet, Dry Main and Dry Sidechain
+faders, with both dry signals delayed by exactly the plugin's latency so they stay sample-aligned, and an
+optional Shape switch per dry signal that imposes the wet signal's dynamics on it through an envelope follower
+(Attack, Release, Link). Bypass is latency-compensated. At default settings the output is identical to 1.0.
+Specification: `docs/features/dry-wet-envelope.md`.
 
 ## Build
 
@@ -48,7 +54,9 @@ cmake --build engine/build -j
 
 | Command | What it checks |
 | --- | --- |
-| `plugin/build/processor_test` | The whole processor: identity path, sidechain handling, latency reporting, state save and restore, window changes crossfading cleanly, the balance macros, the factory presets |
+| `plugin/build/processor_test` | The whole processor: identity path, sidechain handling, latency reporting, state save and restore, window changes crossfading cleanly, the balance macros, the factory presets; since 1.1 also the mixer (defaults bit-identical to 1.0, shaping, bypass, 1.0 session load, engine transitions without a gap) and the editor layout |
+| `plugin/build/mix_alignment_test` | Dry/wet alignment at every window, overlap and transient setting (about two minutes) |
+| `plugin/build/envelope_test` | The envelope follower's step response, cap and Link, without JUCE |
 | `engine/build/golden_test model/golden` | The C++ engine against the Python reference model on 28 cases. All 28 currently pass at −125 to −340 dB |
 | `engine/build/fft_test` | The vDSP transform wrapper against a direct transform |
 | `engine/build/cpu_bench` | Processing cost across the configuration matrix. Prints, does not assert |

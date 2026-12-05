@@ -9,8 +9,12 @@ A JUCE 8 AudioProcessor wrapping the Phase 4 engine (`../engine`) as an AU v2 ef
 | `source/Presets.h` | The 8 supervp.cross~ help-patch presets (spec.md section 3.3) |
 | `source/PluginProcessor.*` | The `AudioProcessor`: buses, `processBlock`, the background-thread engine reinit + crossfade when window/overlap/fftover/transients change, the "duplicated sidechain = no sidechain" quirk, the Amp/Freq Balance push-through, the 8 factory presets, state save/load |
 | `source/PluginEditor.*` | The custom editor: rotary sliders for the 7 core + 2 macro parameters, 3 combo boxes for window/fftover/overlap, a transients toggle, and a preset combo box |
+| `source/EnvelopeFollower.h` | **[v1.1]** The dry-signal envelope follower and Link (no JUCE dependency) |
 | `tests/processor_test.cpp` | Drives `SpectralMorphAudioProcessor::processBlock` directly (no CoreAudio): bus wiring, the identity preset end to end, the sidechain quirk, state round-trip, a live window-size change, the balance macros, and all 8 presets |
-| `CMakeLists.txt` | Fetches JUCE 8.0.17-security, builds AU + Standalone, builds `processor_test` |
+| `tests/mix_alignment_test.cpp` | **[v1.1]** T2: dry/wet alignment at every window × overlap × transients setting |
+| `tests/envelope_test.cpp` | **[v1.1]** T3: unit tests for `EnvelopeFollower.h`, plain C++ |
+| `tests/test_helpers.h` | **[v1.1]** Shared test signals and runners |
+| `CMakeLists.txt` | Fetches JUCE 8.0.17-security, builds AU + Standalone, builds the tests (`processor_test`, `mix_alignment_test`, `envelope_test`, all registered with CTest) and `offline_render` |
 
 ## Build, install, validate
 
@@ -46,7 +50,13 @@ and all 8 presets setting exactly the values in spec.md section 3.3; `auval` rep
   re-initialise the engine (spec.md section 3.2). `processBlock` never allocates: a background `juce::Thread`
   builds a whole new pair of `crossvp::Engine`s off the audio thread, hands it over through an atomic pointer,
   and the audio thread crossfades into it over ~50 ms. Freed engines are deleted on the background thread, not
-  the audio thread.
+  the audio thread. **[v1.1]** The crossfade now starts only after the new engine has warmed up (its latency
+  plus one window), each change rebuilds once rather than twice, and the latency update goes through
+  `juce::AsyncUpdater` (`spec.md` section 5).
+- **[v1.1] Output mixer and bypass.** See `docs/features/dry-wet-envelope.md` and `spec.md` section 3.5. One
+  shared dry delay line feeds both dry faders and the bypass, read at exactly the active engine set's latency.
+  `processBlockBypassed` is overridden and no bypass parameter is declared, because JUCE's AU wrapper only
+  routes the host's bypass there when there is none.
 - **Sidechain quirk.** Some Logic versions pass the main input as the sidechain when its menu is set to "None".
   Each block, a bit-identical sidechain channel is treated as no sidechain (silence fed to the engine's right
   stream instead), so a nonzero Amp/Freq Right does not self-modulate against a false sidechain.

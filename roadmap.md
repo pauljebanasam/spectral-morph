@@ -93,18 +93,31 @@ count.
 A mono sidechain source has never been tested, and the layout check currently accepts only a stereo or
 disabled sidechain. Worth verifying before assuming it works.
 
+## Done in 1.1
+
+Specified in `docs/features/dry-wet-envelope.md`; measurements in `spec.md` §5a and `PROVENANCE.md`.
+
+- **Bypass that compensates latency.** `processBlockBypassed` now outputs the input delayed by exactly the
+  reported latency, with a 20 ms ramp, while the engines keep running so un-bypassing is seamless.
+- **Dry/wet balance**, and more: Wet, Dry Main and Dry Sidechain faders, with both dry signals delayed by
+  exactly the latency, and optional shaping of each dry signal by an envelope that follows the wet signal per
+  channel (Attack, Release, Link).
+- **Engine transitions no longer drop out.** Changing the window settings used to fade into silence for up to
+  the new latency (159 ms measured at window 8192) and then restart abruptly, and every change rebuilt the
+  engine twice. The new engine now warms up before the crossfade, and each change rebuilds once.
+
+Still open from the same area: the mix has no look-ahead, there is no "impose" mode or shape-depth control, and
+the latency is still reported to the host at handoff rather than when the fade completes (feature spec §12).
+
 ## Ideas for further development
 
 ### Things 1.0 should probably have had
 
-- **Bypass that compensates latency.** There is no `processBlockBypassed` override, so bypassing shifts the
-  signal by the reported latency. A delay line matching the current latency fixes it.
-- **Dry/wet balance.** There is no way to blend the input back in. It needs the dry path delayed by exactly
-  the reported latency to stay phase-coherent, which is the same delay line as bypass.
 - **Output level control**, and metering. Some parameter regions are dramatically louder than others. The
   constant product term at Q Exponent 0 is the obvious case.
 - **User presets** beyond the eight factory ones, and a preset browser.
-- **Tooltips**, and a resizable window. The editor is a fixed 720 by 420.
+- **Tooltips** on the 1.0 controls, and a resizable window. The editor is a fixed 720 by 600; 1.1 added
+  tooltips to its new Mix controls only.
 
 ### Going past the original
 
