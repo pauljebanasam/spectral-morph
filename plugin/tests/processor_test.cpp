@@ -5,7 +5,9 @@
 // crossfading without glitching, the Amp/Freq Balance macro push-through, and the 8 help-patch presets.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
+#include <random>
 #include <vector>
 
 #include "../source/PluginProcessor.h"
@@ -62,6 +64,50 @@ Histories runSine(SpectralMorphAudioProcessor& proc, int numBlocks, int blockSiz
         for (int i = 0; i < blockSize; ++i) h.out.push_back(buf.getSample(0, i));
     }
     return h;
+}
+
+// Stereo main + stereo sidechain test signal, one vector per channel (main L, main R, sc L, sc R).
+struct Signal { std::vector<float> ch[4]; size_t size() const { return ch[0].size(); } };
+
+Signal makeNoise(size_t n, unsigned seedMain, unsigned seedSc, float level = 0.25f) {
+    Signal s;
+    std::mt19937 rm(seedMain), rs(seedSc);
+    std::uniform_real_distribution<float> u(-level, level);
+    for (auto& c : s.ch) c.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        s.ch[0][i] = u(rm);
+        s.ch[1][i] = u(rm);
+        s.ch[2][i] = u(rs);
+        s.ch[3][i] = u(rs);
+    }
+    return s;
+}
+
+// Runs `sig` through `proc` in host blocks of `blockSize` (the last one may be shorter). Returns the two output
+// channels. `beforeBlock(sampleOffset)` runs before each block.
+struct Stereo { std::vector<float> l, r; };
+
+Stereo runSignal(SpectralMorphAudioProcessor& proc, const Signal& sig, int blockSize,
+                 const std::function<void(size_t)>& beforeBlock = {}) {
+    Stereo out;
+    out.l.resize(sig.size());
+    out.r.resize(sig.size());
+    juce::AudioBuffer<float> buf(4, blockSize);
+    juce::MidiBuffer midi;
+    for (size_t pos = 0; pos < sig.size(); pos += (size_t) blockSize) {
+        const int n = (int) std::min<size_t>((size_t) blockSize, sig.size() - pos);
+        if (beforeBlock) beforeBlock(pos);
+        buf.setSize(4, n, false, false, true);
+        for (int c = 0; c < 4; ++c) std::memcpy(buf.getWritePointer(c), sig.ch[c].data() + pos, sizeof(float) * (size_t) n);
+        proc.processBlock(buf, midi);
+        std::memcpy(out.l.data() + pos, buf.getReadPointer(0), sizeof(float) * (size_t) n);
+        std::memcpy(out.r.data() + pos, buf.getReadPointer(1), sizeof(float) * (size_t) n);
+    }
+    return out;
+}
+
+bool bitEqual(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), sizeof(float) * a.size()) == 0;
 }
 
 }  // namespace
@@ -214,6 +260,19 @@ int main() {
             std::printf("  FAIL: recalling a preset changed the window size\n");
             ++failures;
         }
+    }
+
+    // --- 7. A host block longer than maxBlockSize_ is processed in chunks with no change to the output ---
+    {
+        const Signal sig = makeNoise(60000, 11, 12);
+        SpectralMorphAudioProcessor small, big;
+        small.prepareToPlay(sr, blockSize);
+        big.prepareToPlay(sr, blockSize);   // maxBlockSize_ = 8192, so a 20000-sample block needs 3 chunks
+        auto a = runSignal(small, sig, blockSize);
+        auto b = runSignal(big, sig, 20000);
+        bool same = bitEqual(a.l, b.l) && bitEqual(a.r, b.r);
+        std::printf("oversized host block (20000 vs 512): %s\n", same ? "bit-identical" : "DIFFERENT");
+        if (!same) { std::printf("  FAIL: chunked processing changed the output\n"); ++failures; }
     }
 
     std::printf(failures == 0 ? "ALL PASS\n" : "%d FAILURE(S)\n", failures);

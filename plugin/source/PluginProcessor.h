@@ -81,6 +81,17 @@ private:
     // feedback loop (PROVENANCE.md). May run on the audio thread if the host automates these; see the .cpp.
     void parameterChanged(const juce::String& parameterID, float newValue) override;
 
+    // The audio callback. processBlock() (and, from v1.1, processBlockBypassed()) both land here; the host block
+    // is processed in chunks of at most maxBlockSize_ so every buffer allocated in prepareToPlay() always
+    // suffices, whatever block size the host passes (docs/features/dry-wet-envelope.md section 8).
+    void processInternal(juce::AudioBuffer<float>& buffer);
+    void processChunk(const juce::AudioBuffer<float>& mainIn, const juce::AudioBuffer<float>& scBus,
+                      juce::AudioBuffer<float>& mainOut, int numCh, int start, int n);
+    // Hands a finished engine set to the background thread for deletion. If every garbage slot is full it is
+    // parked in retiredPending_ and retried on the next chunk, so the audio thread never frees memory.
+    void retireEngineSet(EngineChannelSet* old);
+    void flushRetiredPending();
+
     int currentProgram_ = 0;
 
     static constexpr int kGarbageSlots = 4;
@@ -104,6 +115,10 @@ private:
     int crossfadeLength_ = 0;
     int crossfadeRemaining_ = 0;
 
+    EngineChannelSet* retiredPending_ = nullptr;   // audio-thread only; see retireEngineSet()
+
+    // All allocated in prepareToPlay(), numChannels_ x maxBlockSize_ (never resized on the audio thread).
+    juce::AudioBuffer<float> inputCopy_;
     juce::AudioBuffer<float> fadeFromBuffer_, fadeToBuffer_;
     juce::AudioBuffer<float> silentSidechain_;
 

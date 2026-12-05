@@ -30,6 +30,7 @@ SpectralMorphAudioProcessor::~SpectralMorphAudioProcessor() {
     delete current_.load();
     delete incoming_.exchange(nullptr);
     for (auto& g : garbage_) delete g.exchange(nullptr);
+    delete retiredPending_;
 }
 
 void SpectralMorphAudioProcessor::parameterChanged(const juce::String& parameterID, float newValue) {
@@ -127,6 +128,7 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     maxBlockSize_ = std::max(samplesPerBlock, kMinMaxBlock);
     numChannels_ = std::max(1, getMainBusNumInputChannels());
 
+    inputCopy_.setSize(numChannels_, maxBlockSize_);
     fadeFromBuffer_.setSize(numChannels_, maxBlockSize_);
     fadeToBuffer_.setSize(numChannels_, maxBlockSize_);
     silentSidechain_.setSize(1, maxBlockSize_);
@@ -139,6 +141,8 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     delete current_.exchange(fresh.release());
     delete incoming_.exchange(nullptr);
     for (auto& g : garbage_) delete g.exchange(nullptr);
+    delete retiredPending_;
+    retiredPending_ = nullptr;
     isFading_ = false;
     fadeFrom_ = fadeTo_ = nullptr;
     crossfadeLength_ = (int) std::round(0.05 * sampleRate_);   // ~50 ms (spec 3.2, "short engine crossfade")
@@ -188,6 +192,10 @@ void SpectralMorphAudioProcessor::run() {
 }
 
 void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    processInternal(buffer);
+}
+
+void SpectralMorphAudioProcessor::processInternal(juce::AudioBuffer<float>& buffer) {
     juce::ScopedNoDenormals noDenormals;
 
     // Request a reinit if a window/fftover/overlap/transients parameter changed since the last block. This
@@ -207,21 +215,32 @@ void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     auto mainOut = getBusBuffer(buffer, false, 0);
     const int numCh = std::min(numChannels_, mainOut.getNumChannels());
 
+    for (int start = 0; start < numSamples; start += maxBlockSize_)
+        processChunk(mainIn, scBus, mainOut, numCh, start, std::min(maxBlockSize_, numSamples - start));
+
+    for (int ch = numCh; ch < mainOut.getNumChannels(); ++ch) mainOut.clear(ch, 0, numSamples);
+}
+
+void SpectralMorphAudioProcessor::processChunk(const juce::AudioBuffer<float>& mainIn,
+                                               const juce::AudioBuffer<float>& scBus,
+                                               juce::AudioBuffer<float>& mainOut, int numCh, int start, int n) {
+    flushRetiredPending();
+
     // Snapshot the main input before engines overwrite the (possibly aliased) output buffer in place.
-    juce::AudioBuffer<float> inputCopy(numCh, numSamples);
-    for (int ch = 0; ch < numCh; ++ch) inputCopy.copyFrom(ch, 0, mainIn, ch, 0, numSamples);
+    for (int ch = 0; ch < numCh; ++ch) inputCopy_.copyFrom(ch, 0, mainIn, ch, start, n);
 
     std::array<const float*, 2> rightIn{};
     for (int ch = 0; ch < numCh; ++ch) {
-        const float* sc = (scBus.getNumChannels() > ch) ? scBus.getReadPointer(ch) : nullptr;
+        const float* sc = (scBus.getNumChannels() > ch) ? scBus.getReadPointer(ch, start) : nullptr;
         // Logic quirk (spec 5): some versions pass the main input as the sidechain when none is routed.
         // Treat a bit-identical sidechain as "no sidechain" so a nonzero x/y does not self-modulate.
-        bool identical = sc != nullptr && std::memcmp(sc, inputCopy.getReadPointer(ch), sizeof(float) * (size_t) numSamples) == 0;
+        bool identical = sc != nullptr && std::memcmp(sc, inputCopy_.getReadPointer(ch), sizeof(float) * (size_t) n) == 0;
         rightIn[(size_t) ch] = (sc != nullptr && !identical) ? sc : silentSidechain_.getReadPointer(0);
     }
 
-    // Pick up a ready reinit at a block boundary and start its crossfade.
-    if (!isFading_) {
+    // Pick up a ready reinit at a chunk boundary and start its crossfade. Not while a retired set is still
+    // parked, so at most one set is ever waiting in retiredPending_.
+    if (!isFading_ && retiredPending_ == nullptr) {
         if (auto* next = incoming_.exchange(nullptr)) {
             fadeFrom_ = current_.load();
             fadeTo_ = next;
@@ -235,53 +254,51 @@ void SpectralMorphAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     if (!isFading_) {
         auto* set = current_.load();
         pushLiveParams(*set);
-        for (int ch = 0; ch < numCh; ++ch) {
-            int done = 0;
-            while (done < numSamples) {
-                int chunk = std::min(numSamples - done, maxBlockSize_);
-                set->engines[(size_t) ch]->process(inputCopy.getReadPointer(ch) + done, rightIn[(size_t) ch] + done,
-                                                    mainOut.getWritePointer(ch) + done, chunk);
-                done += chunk;
-            }
-        }
+        for (int ch = 0; ch < numCh; ++ch)
+            set->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
+                                                mainOut.getWritePointer(ch, start), n);
     } else {
         for (int ch = 0; ch < numCh; ++ch) {
-            int done = 0;
-            while (done < numSamples) {
-                int chunk = std::min(numSamples - done, maxBlockSize_);
-                fadeFrom_->engines[(size_t) ch]->process(inputCopy.getReadPointer(ch) + done, rightIn[(size_t) ch] + done,
-                                                          fadeFromBuffer_.getWritePointer(ch) + done, chunk);
-                fadeTo_->engines[(size_t) ch]->process(inputCopy.getReadPointer(ch) + done, rightIn[(size_t) ch] + done,
-                                                        fadeToBuffer_.getWritePointer(ch) + done, chunk);
-                done += chunk;
-            }
+            fadeFrom_->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
+                                                      fadeFromBuffer_.getWritePointer(ch), n);
+            fadeTo_->engines[(size_t) ch]->process(inputCopy_.getReadPointer(ch), rightIn[(size_t) ch],
+                                                    fadeToBuffer_.getWritePointer(ch), n);
         }
-        for (int i = 0; i < numSamples; ++i) {
+        for (int i = 0; i < n; ++i) {
             float g = crossfadeLength_ > 0
                           ? 1.0f - (float) std::max(0, crossfadeRemaining_ - i) / (float) crossfadeLength_
                           : 1.0f;
             for (int ch = 0; ch < numCh; ++ch)
-                mainOut.getWritePointer(ch)[i] = (1.0f - g) * fadeFromBuffer_.getReadPointer(ch)[i]
-                                                + g * fadeToBuffer_.getReadPointer(ch)[i];
+                mainOut.getWritePointer(ch, start)[i] = (1.0f - g) * fadeFromBuffer_.getReadPointer(ch)[i]
+                                                       + g * fadeToBuffer_.getReadPointer(ch)[i];
         }
-        crossfadeRemaining_ -= numSamples;
+        crossfadeRemaining_ -= n;
         if (crossfadeRemaining_ <= 0) {
             isFading_ = false;
             current_.store(fadeTo_);
             auto* old = fadeFrom_;
             fadeFrom_ = fadeTo_ = nullptr;
-            for (auto& g : garbage_) {
-                EngineChannelSet* expected = nullptr;
-                if (g.compare_exchange_strong(expected, old)) {
-                    old = nullptr;
-                    break;
-                }
-            }
-            if (old != nullptr) delete old;   // every garbage slot was full: extremely rare, free it directly
+            retireEngineSet(old);
         }
     }
+}
 
-    for (int ch = numCh; ch < mainOut.getNumChannels(); ++ch) mainOut.clear(ch, 0, numSamples);
+void SpectralMorphAudioProcessor::retireEngineSet(EngineChannelSet* old) {
+    for (auto& g : garbage_) {
+        EngineChannelSet* expected = nullptr;
+        if (g.compare_exchange_strong(expected, old)) return;
+    }
+    // Every garbage slot is full (extremely rare: the background thread empties them every 50 ms). Park it and
+    // retry on the next chunk rather than freeing it here (decision, Paul, 2026-12-05; PROVENANCE.md).
+    jassert(retiredPending_ == nullptr);   // guaranteed: no new handoff is picked up while one is parked
+    retiredPending_ = old;
+}
+
+void SpectralMorphAudioProcessor::flushRetiredPending() {
+    if (retiredPending_ == nullptr) return;
+    auto* old = retiredPending_;
+    retiredPending_ = nullptr;
+    retireEngineSet(old);
 }
 
 juce::AudioProcessorEditor* SpectralMorphAudioProcessor::createEditor() { return new PluginEditor(*this); }
