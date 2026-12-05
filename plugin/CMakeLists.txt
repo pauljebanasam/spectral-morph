@@ -82,9 +82,14 @@ add_executable(mix_alignment_test tests/mix_alignment_test.cpp)
 target_link_libraries(mix_alignment_test PRIVATE SpectralMorph)
 target_include_directories(mix_alignment_test PRIVATE source)
 
+# T3 of docs/features/dry-wet-envelope.md: unit tests for source/EnvelopeFollower.h. Plain C++, no JUCE.
+add_executable(envelope_test tests/envelope_test.cpp)
+target_compile_features(envelope_test PRIVATE cxx_std_17)
+
 enable_testing()
 add_test(NAME processor_test COMMAND processor_test)
 add_test(NAME mix_alignment_test COMMAND mix_alignment_test)
+add_test(NAME envelope_test COMMAND envelope_test)
 
 # Phase 7 ABX helper (spec 6, criterion 7): renders a WAV through the same AudioProcessor code the AU ships,
 # with no Logic/CoreAudio session needed. See plugin/tools/README.md.

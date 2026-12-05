@@ -16,6 +16,7 @@
 #include <crossvp/Engine.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "EnvelopeFollower.h"
 #include "Params.h"
 #include "Presets.h"
 
@@ -168,6 +169,13 @@ private:
     int ringPos_ = 0;   // ring index of the first sample of the current chunk
 
     Smoother wetGain_, dryMainGain_, drySidechainGain_;   // linear gain, 20 ms linear ramps
+    Smoother shapeMain_, shapeSidechain_;                 // shape amount s, 0 <-> 1 over 10 ms (feature spec 4.4)
+    Smoother link_;                                       // k = envLink / 100, 20 ms linear ramp
+
+    // Envelope follower on the wet signal (before its fader), per output channel (feature spec 4.1). Never
+    // reset at an engine re-initialisation, so the envelope stays continuous through a window change.
+    sm::StereoEnvelope envelope_;
+    float attackMs_ = -1.0f, releaseMs_ = -1.0f;   // last values applied; coefficients recomputed on change
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectralMorphAudioProcessor)
 };

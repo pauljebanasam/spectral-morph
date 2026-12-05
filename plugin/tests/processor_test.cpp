@@ -394,6 +394,68 @@ int main() {
         if (!allDefault || !same) { std::printf("  FAIL: 1.0 session did not load as 1.0\n"); ++failures; }
     }
 
+    // --- T3 (processor level). Shape off: dry main 0 dB, Wet -inf -> output == input delayed by L, bit for bit ---
+    {
+        const Signal sig = makeNoise(30000, 71, 72);
+        SpectralMorphAudioProcessor proc;
+        setParam(proc, Params::wetLevelId, Params::levelMinDb);
+        setParam(proc, Params::dryMainLevelId, 0.0f);
+        proc.prepareToPlay(sr, blockSize);
+        const size_t L = (size_t) proc.getLatencySamples();
+        auto out = runSignal(proc, sig, blockSize);
+        std::vector<float> wantL(sig.size(), 0.0f), wantR(sig.size(), 0.0f);
+        for (size_t i = L; i < sig.size(); ++i) { wantL[i] = sig.ch[0][i - L]; wantR[i] = sig.ch[1][i - L]; }
+        bool same = bitEqual(out.l, wantL) && bitEqual(out.r, wantR);
+        std::printf("T3 shape off, dry main 0 dB, wet -inf: output %s input delayed by L = %zu\n",
+                    same ? "memcmp-equal to" : "DIFFERENT from", L);
+        if (!same) { std::printf("  FAIL: unshaped dry signal is not bit-exact\n"); ++failures; }
+    }
+
+    // --- T4. Per-channel shaping: main = noise in L, exact silence in R (identity -> wet silent in R);
+    //         sidechain = one steady noise in both channels; Dry Sidechain 0 dB, shape on, Wet -inf ---
+    {
+        Signal sig = makeNoise(88200, 81, 82);
+        for (size_t i = 0; i < sig.size(); ++i) { sig.ch[1][i] = 0.0f; sig.ch[3][i] = sig.ch[2][i]; }
+        auto configure = [&](SpectralMorphAudioProcessor& proc, float link, bool shapeOn) {
+            setParam(proc, Params::wetLevelId, Params::levelMinDb);
+            setParam(proc, Params::drySidechainLevelId, 0.0f);
+            setParam(proc, Params::drySidechainShapeId, shapeOn ? 1.0f : 0.0f);
+            setParam(proc, Params::envLinkId, link);
+            proc.prepareToPlay(sr, blockSize);
+        };
+        // Link 0 %: shape switched on mid-stream, so the 10 ms ramp is exercised.
+        SpectralMorphAudioProcessor p0;
+        configure(p0, 0.0f, false);
+        const size_t switchAt = 44032;
+        auto o0 = runSignal(p0, sig, blockSize, [&](size_t pos) {
+            if (pos == switchAt) setParam(p0, Params::drySidechainShapeId, 1.0f);
+        });
+        size_t zeroFrom = o0.r.size();   // first sample from which R stays exactly 0 to the end
+        while (zeroFrom > 0 && o0.r[zeroFrom - 1] == 0.0f) --zeroFrom;
+        double rmsL = 0;
+        size_t nonZeroL = 0;
+        for (size_t i = switchAt + 441; i < o0.l.size(); ++i) { rmsL += (double) o0.l[i] * o0.l[i]; nonZeroL += o0.l[i] != 0.0f; }
+        rmsL = 10.0 * std::log10(rmsL / (double) (o0.l.size() - switchAt - 441) + 1e-30);
+        const double rampMs = 1000.0 * (double) ((long long) zeroFrom - (long long) switchAt) / sr;
+        std::printf("T4 link 0 %%: R output exactly 0 from %.2f ms after the shape switch to the end (ramp 10 ms); "
+                    "L output %.1f dB RMS, %zu of %zu samples non-zero\n", rampMs, rmsL, nonZeroL,
+                    o0.l.size() - switchAt - 441);
+        if (zeroFrom > switchAt + 441 || zeroFrom < switchAt || nonZeroL == 0) {
+            std::printf("  FAIL: per-channel shaping did not silence R / pass L\n");
+            ++failures;
+        }
+        // Link 100 %: both channels follow max(e_L, e_R) -> identical outputs.
+        SpectralMorphAudioProcessor p1;
+        configure(p1, 100.0f, true);
+        auto o1 = runSignal(p1, sig, blockSize);
+        double rms1 = 0;
+        for (float v : o1.l) rms1 += (double) v * v;
+        rms1 = 10.0 * std::log10(rms1 / (double) o1.l.size() + 1e-30);
+        bool same = bitEqual(o1.l, o1.r);
+        std::printf("T4 link 100 %%: L and R outputs %s (%.1f dB RMS)\n", same ? "memcmp-equal" : "DIFFERENT", rms1);
+        if (!same || rms1 < -60.0) { std::printf("  FAIL: link 100 %% did not give identical channels\n"); ++failures; }
+    }
+
     // --- T5. Engine transition (window 1024 -> 8192, overlap 8): (a) wet identity, (b) dry main ---
     {
         auto a = runTransition(sr, 0.0f, Params::levelMinDb, false);

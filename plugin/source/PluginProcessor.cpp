@@ -153,8 +153,14 @@ void SpectralMorphAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     wetGain_.reset(sampleRate_, 0.02);
     dryMainGain_.reset(sampleRate_, 0.02);
     drySidechainGain_.reset(sampleRate_, 0.02);
+    shapeMain_.reset(sampleRate_, 0.01);
+    shapeSidechain_.reset(sampleRate_, 0.01);
+    link_.reset(sampleRate_, 0.02);
+    envelope_.reset();                       // detector state starts at 0 (feature spec 4.1)
+    attackMs_ = releaseMs_ = -1.0f;          // force the coefficients to be computed for this sample rate
     updateMixTargets();
-    for (auto* sm : {&wetGain_, &dryMainGain_, &drySidechainGain_}) sm->setCurrentAndTargetValue(sm->getTargetValue());
+    for (auto* sm : {&wetGain_, &dryMainGain_, &drySidechainGain_, &shapeMain_, &shapeSidechain_, &link_})
+        sm->setCurrentAndTargetValue(sm->getTargetValue());
 
     auto cfg = configFromParams();
     auto fresh = buildEngineSet(cfg, numChannels_, maxBlockSize_);
@@ -356,6 +362,16 @@ void SpectralMorphAudioProcessor::updateMixTargets() {
     wetGain_.setTargetValue(Params::levelDbToGain(raw(Params::wetLevelId)));
     dryMainGain_.setTargetValue(Params::levelDbToGain(raw(Params::dryMainLevelId)));
     drySidechainGain_.setTargetValue(Params::levelDbToGain(raw(Params::drySidechainLevelId)));
+    shapeMain_.setTargetValue(raw(Params::dryMainShapeId) > 0.5f ? 1.0f : 0.0f);
+    shapeSidechain_.setTargetValue(raw(Params::drySidechainShapeId) > 0.5f ? 1.0f : 0.0f);
+    link_.setTargetValue(raw(Params::envLinkId) / 100.0f);
+    // Attack/Release: no smoothing; the coefficients are recomputed (once per chunk at most) when a value changes.
+    const float a = raw(Params::envAttackId), r = raw(Params::envReleaseId);
+    if (!juce::exactlyEqual(a, attackMs_) || !juce::exactlyEqual(r, releaseMs_)) {
+        attackMs_ = a;
+        releaseMs_ = r;
+        envelope_.setTimes(0.001 * a, 0.001 * r, sampleRate_);
+    }
 }
 
 void SpectralMorphAudioProcessor::writeDryRing(int lane, const float* src, int n) {
@@ -370,11 +386,24 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
     const GainMode wetMode = modeOf(wetGain_);
     const GainMode mainMode = modeOf(dryMainGain_);
     const GainMode scMode = modeOf(drySidechainGain_);
+    const GainMode shapeMainMode = modeOf(shapeMain_);
+    const GainMode shapeScMode = modeOf(shapeSidechain_);
+    const bool linkRamp = link_.isSmoothing();
+    const int envCh = std::min(numCh, sm::StereoEnvelope::kMaxChannels);
+    float w[sm::StereoEnvelope::kMaxChannels] = {};
 
     // Fast path (feature spec 8.4): at the default settings the output is the wet signal, bit for bit as in 1.0.
-    // Multiplying by 1 and adding 0 would not be enough (-0.0f + 0.0f == +0.0f).
+    // Multiplying by 1 and adding 0 would not be enough (-0.0f + 0.0f == +0.0f). The follower still tracks the
+    // wet signal and the shape/link ramps still advance, so raising a dry fader later starts from current state.
     if (wetMode == GainMode::unity && mainMode == GainMode::zero && scMode == GainMode::zero) {
         for (int ch = 0; ch < numCh; ++ch) mainOut.copyFrom(ch, start, wetBuffer_, ch, 0, n);
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < envCh; ++c) w[c] = wetBuffer_.getReadPointer(c)[i];
+            envelope_.track(w, envCh);
+        }
+        shapeMain_.skip(n);
+        shapeSidechain_.skip(n);
+        link_.skip(n);
         return;
     }
 
@@ -392,12 +421,28 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
         if (juce::exactlyEqual(g, 1.0f)) return b;
         return (1.0f - g) * a + g * b;
     };
+    // Shape gain S = (1 - s) + s * G (feature spec 4.4). Shape off and steady: the dry signal passes untouched.
+    auto shape = [](GainMode m, float s, float G, float x) {
+        if (m == GainMode::zero) return x;
+        if (m == GainMode::unity) return G * x;
+        return ((1.0f - s) + s * G) * x;
+    };
 
+    float G[sm::StereoEnvelope::kMaxChannels] = {};
     for (int i = 0; i < n; ++i) {
         const float wg = wetMode == GainMode::ramp ? wetGain_.getNextValue() : wetGain_.getCurrentValue();
         const float mg = mainMode == GainMode::ramp ? dryMainGain_.getNextValue() : dryMainGain_.getCurrentValue();
         const float sg = scMode == GainMode::ramp ? drySidechainGain_.getNextValue() : drySidechainGain_.getCurrentValue();
+        const float sM = shapeMainMode == GainMode::ramp ? shapeMain_.getNextValue() : shapeMain_.getCurrentValue();
+        const float sS = shapeScMode == GainMode::ramp ? shapeSidechain_.getNextValue() : shapeSidechain_.getCurrentValue();
+        const double k = linkRamp ? (double) link_.getNextValue() : (double) link_.getCurrentValue();
+
+        // Follower and Link for this sample, from the wet signal before its fader (feature spec 4.1).
+        for (int c = 0; c < envCh; ++c) w[c] = wetBuffer_.getReadPointer(c)[i];
+        envelope_.process(w, envCh, k, G);
+
         for (int ch = 0; ch < numCh; ++ch) {
+            const float Gc = G[std::min(ch, envCh - 1)];
             // Sum only the terms that contribute; a steady gain of exactly 1 skips its multiply, so a single
             // unity term passes bit-exactly.
             float acc = 0.0f;
@@ -409,8 +454,8 @@ void SpectralMorphAudioProcessor::mixChunk(juce::AudioBuffer<float>& mainOut, in
                 any = true;
             };
             add(wetMode, wg, wetBuffer_.getReadPointer(ch)[i]);
-            if (mainMode != GainMode::zero) add(mainMode, mg, tap(ch, i));
-            if (scMode != GainMode::zero) add(scMode, sg, tap(2 + ch, i));
+            if (mainMode != GainMode::zero) add(mainMode, mg, shape(shapeMainMode, sM, Gc, tap(ch, i)));
+            if (scMode != GainMode::zero) add(scMode, sg, shape(shapeScMode, sS, Gc, tap(2 + ch, i)));
             mainOut.getWritePointer(ch, start)[i] = acc;
         }
     }
