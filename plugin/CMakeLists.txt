@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SpectralMorphPlugin VERSION 1.0.0 LANGUAGES C CXX OBJC OBJCXX)
+project(SpectralMorphPlugin VERSION 1.1.0 LANGUAGES C CXX OBJC OBJCXX)
 
 if(NOT APPLE)
   message(FATAL_ERROR "This plugin targets Logic Pro on macOS only (spec.md section 1).")
@@ -29,7 +29,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine ${CMAKE_CURRENT_BINARY_DI
 # --- the plugin -----------------------------------------------------------------------------------------
 # No IRCAM or SuperVP names anywhere here (spec.md section 2, clean-room rule 4).
 juce_add_plugin(SpectralMorph
-  VERSION ${PROJECT_VERSION}          # 1.0.0 - also what the AU reports and the UI shows
+  VERSION ${PROJECT_VERSION}          # 1.1.0 - also what the AU reports and the UI shows
   COMPANY_NAME "Paul Jebanasam"
   BUNDLE_ID "com.pauljebanasam.spectralmorph"
   PLUGIN_MANUFACTURER_CODE Pjeb
@@ -72,12 +72,24 @@ target_link_libraries(SpectralMorph PUBLIC
 add_executable(processor_test tests/processor_test.cpp)
 target_link_libraries(processor_test PRIVATE SpectralMorph)
 target_include_directories(processor_test PRIVATE source)
-# Only this console test needs a local dispatch loop (to flush the background thread's MessageManager::callAsync
-# latency update, PluginProcessor.cpp run()); the shipped plugin targets do not get this definition.
+# Only this console test needs a local dispatch loop (to flush the background thread's asynchronous latency
+# update, PluginProcessor.cpp run(), juce::AsyncUpdater); the shipped plugin targets do not get this definition.
 target_compile_definitions(processor_test PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+
+# T2 of docs/features/dry-wet-envelope.md (dry/wet alignment over every window/overlap/transients setting).
+# Its own executable because it takes about two minutes (feature spec section 10).
+add_executable(mix_alignment_test tests/mix_alignment_test.cpp)
+target_link_libraries(mix_alignment_test PRIVATE SpectralMorph)
+target_include_directories(mix_alignment_test PRIVATE source)
+
+# T3 of docs/features/dry-wet-envelope.md: unit tests for source/EnvelopeFollower.h. Plain C++, no JUCE.
+add_executable(envelope_test tests/envelope_test.cpp)
+target_compile_features(envelope_test PRIVATE cxx_std_17)
 
 enable_testing()
 add_test(NAME processor_test COMMAND processor_test)
+add_test(NAME mix_alignment_test COMMAND mix_alignment_test)
+add_test(NAME envelope_test COMMAND envelope_test)
 
 # Phase 7 ABX helper (spec 6, criterion 7): renders a WAV through the same AudioProcessor code the AU ships,
 # with no Logic/CoreAudio session needed. See plugin/tools/README.md.
