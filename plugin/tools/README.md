@@ -21,6 +21,30 @@ plugin/build/offline_render --main cello.wav --sidechain voice.wav --out pair1_p
 is 32-bit float stereo WAV, same sample rate as `--main`, with the engine's own startup delay baked in exactly
 as a real render has (do not trim it before comparing against the original).
 
+### Dry/wet mix and envelope shaping (v1.1)
+
+The mixer parameters of `docs/features/dry-wet-envelope.md` have flags too, so the feature can be rendered
+without Logic:
+
+```
+--wet-db v   --dry-main-db v   --dry-sc-db v       levels in dB, -72 to +6; each accepts -inf
+--shape-main   --shape-sc                         envelope-shape the dry main / dry sidechain signal
+--attack-ms v   --release-ms v   --link v         0.1-100 ms (default 5), 10-2000 ms (default 150), 0-100 %
+```
+
+Defaults are Wet 0 dB, both dry -inf, shaping off, which renders exactly what 1.0 rendered. Examples:
+
+```
+# Dry sidechain pulsing with the cross-synthesis (amplitudes from main), wet signal muted:
+plugin/build/offline_render --main drums.wav --sidechain pad.wav --out pulse.wav --preset 3 \
+    --wet-db -inf --dry-sc-db 0 --shape-sc --attack-ms 2 --release-ms 120
+# Half wet, half dry main (the dry is delayed by the plugin's latency, so the two stay aligned):
+plugin/build/offline_render --main cello.wav --sidechain voice.wav --out blend.wav --preset 3 \
+    --wet-db -6 --dry-main-db -6
+```
+
+A value outside a parameter's range is rejected rather than clamped.
+
 For the "original" half of each pair, render the same `--main`/`--sidechain` WAVs through the real
 `supervp.cross~` in Max with the same X/Y/x/y/q/e/phasesync/window/overlap/transients, the same way the
 harness renders were made (`harness/README.md`).
