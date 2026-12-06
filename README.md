@@ -24,7 +24,8 @@ Since 1.1, an output mixer blends the cross-synthesis with the two inputs: Wet, 
 faders, with both dry signals delayed by exactly the plugin's latency so they stay sample-aligned, and an
 optional Shape switch per dry signal that imposes the wet signal's dynamics on it through an envelope follower
 (Attack, Release, Link). Bypass is latency-compensated. At default settings the output is identical to 1.0.
-Specification: `docs/features/dry-wet-envelope.md`.
+Specification: `docs/features/dry-wet-envelope.md`. What shipped, and how it differs from that plan:
+`spec.md` §5b. Release history: `CHANGELOG.md`.
 
 ## Build
 
@@ -72,6 +73,8 @@ cmake --build engine/build -j
 | `AB Tests/` | The comparison rig: renders a parameter matrix through the engine and through Max, aligns both onto one timeline, and reports per-row agreement |
 | `spec.md` | The specification and the source of truth. Every claim carries a confidence tag and a source |
 | `PROVENANCE.md` | Where every algorithmic choice came from. Append to this rather than rewriting it |
+| `CHANGELOG.md` | What changed in each release |
+| `docs/features/` | Specifications for features added after 1.0, one file per feature |
 | `docs/research-notes.md` | The research synthesis, with citations into the papers and documentation |
 | `roadmap.md` | Known gaps, open questions, and ideas for further development |
 

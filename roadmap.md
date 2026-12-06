@@ -95,7 +95,9 @@ disabled sidechain. Worth verifying before assuming it works.
 
 ## Done in 1.1
 
-Specified in `docs/features/dry-wet-envelope.md`; measurements in `spec.md` §5a and `PROVENANCE.md`.
+Specified in `docs/features/dry-wet-envelope.md`. Measurements are in `spec.md` §5a and `PROVENANCE.md`.
+Differences from the plan are in `spec.md` §5b. Paul accepted it on 2026-12-06 after listening checks L1–L6 in
+Logic; L4 confirmed that Logic's bypass button takes the latency-compensated route.
 
 - **Bypass that compensates latency.** `processBlockBypassed` now outputs the input delayed by exactly the
   reported latency, with a 20 ms ramp, while the engines keep running so un-bypassing is seamless.

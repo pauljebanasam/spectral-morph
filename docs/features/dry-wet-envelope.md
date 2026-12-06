@@ -2,6 +2,10 @@
 
 Spectral Morph 1.1 · Drafted 2026-12-05 · Owner: Paul · Status: **approved for implementation**
 
+> **Implemented in Spectral Morph 1.1.0** and accepted by Paul on 2026-12-06 after listening checks L1–L6.
+> This file is kept as approved. What was built, the test and listening results, and every difference from
+> this plan are in `spec.md` §5b.
+
 Lives in the repository at `docs/features/dry-wet-envelope.md`. `spec.md` stays the source of truth for the
 plugin as a whole; it gains a short section (see §11) that points here.
 
